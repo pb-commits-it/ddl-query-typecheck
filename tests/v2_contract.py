@@ -412,11 +412,113 @@ def run_check_contract(bin_path):
     return cases
 
 
+def run_coercion_contract(bin_path):
+    cases = 0
+
+    # Clean typed query with bigint_col = 1 and typed TIMESTAMP literal passes --strict-coercion
+    clean_sql = (
+        "CREATE TABLE t (id BIGINT NOT NULL DEFAULT 0, amt NUMERIC(8, 2) NOT NULL DEFAULT 12.34, "
+        "ts TIMESTAMP NOT NULL, code VARCHAR(10) NOT NULL DEFAULT 'ok');"
+        "SELECT id, amt FROM t WHERE id = 1 AND amt = 10 AND ts > TIMESTAMP '2026-01-01 00:00:00';"
+    ).encode("ascii")
+    p_clean = expect_columns(
+        "coercion-clean-strict",
+        bin_path,
+        clean_sql,
+        [("id", "bigint", "never"), ("amt", "numeric(8,2)", "never")],
+        extra_args=("--strict-coercion",),
+    )
+    if p_clean["gate"]["strict_coercion"] is not True or p_clean["gate"]["blocking_count"] != 0:
+        raise V2ContractError(f"coercion-clean-strict: bad gate {p_clean['gate']!r}")
+    if p_clean["diagnostics"]:
+        raise V2ContractError(f"coercion-clean-strict: unexpected diagnostics {p_clean['diagnostics']!r}")
+    cases += 1
+
+    # NUMERIC vs DOUBLE -> DQT309 (exit 0 default, exit 1 under --strict-coercion)
+    lossy_sql = (
+        "CREATE TABLE t (n NUMERIC NOT NULL, d DOUBLE PRECISION NOT NULL);"
+        "SELECT n + d AS s FROM t;"
+    ).encode("ascii")
+    rc0, out0, err0 = run_bin(bin_path, ["check"], lossy_sql)
+    p0 = ensure_ascii_json("coercion-dqt309-default", out0, err0)
+    if rc0 != 0 or [d["rule_id"] for d in p0["diagnostics"]] != ["DQT309"]:
+        raise V2ContractError(f"coercion-dqt309-default: rc={rc0} payload={p0!r}")
+    p1 = expect_rule(
+        "coercion-dqt309-strict",
+        bin_path,
+        lossy_sql,
+        "DQT309",
+        expect_complete=True,
+        extra_args=("--strict-coercion",),
+    )
+    if p1["diagnostics"][0]["escalated"] is not True or p1["gate"]["blocking_count"] != 1:
+        raise V2ContractError(f"coercion-dqt309-strict: bad escalation {p1!r}")
+    cases += 2
+
+    # TIMESTAMP vs TIMESTAMPTZ -> DQT310
+    tz_sql = (
+        "CREATE TABLE t (ts TIMESTAMP NOT NULL, tz TIMESTAMPTZ NOT NULL);"
+        "SELECT ts FROM t WHERE ts = tz;"
+    ).encode("ascii")
+    expect_rule(
+        "coercion-dqt310-strict",
+        bin_path,
+        tz_sql,
+        "DQT310",
+        expect_complete=True,
+        extra_args=("--strict-coercion",),
+    )
+    cases += 1
+
+    # INT DEFAULT 1.5 -> DQT309
+    def_sql = b"CREATE TABLE t (a INT DEFAULT 1.5); SELECT a FROM t;"
+    expect_rule(
+        "coercion-default-dqt309",
+        bin_path,
+        def_sql,
+        "DQT309",
+        expect_complete=True,
+        extra_args=("--strict-coercion",),
+    )
+    cases += 1
+
+    # x = NULL -> DQT305
+    null_cmp = b"CREATE TABLE t (x INT NOT NULL); SELECT x FROM t WHERE x = NULL;"
+    expect_rule(
+        "coercion-eq-null-dqt305",
+        bin_path,
+        null_cmp,
+        "DQT305",
+        expect_complete=True,
+        extra_args=("--strict-coercion",),
+    )
+    cases += 1
+
+    # int / int -> DQT311
+    div_sql = b"CREATE TABLE t (a INT NOT NULL, b INT NOT NULL); SELECT a / b AS q FROM t;"
+    expect_rule(
+        "coercion-int-div-dqt311",
+        bin_path,
+        div_sql,
+        "DQT311",
+        expect_complete=True,
+        extra_args=("--strict-coercion",),
+    )
+    cases += 1
+
+    return cases
+
+
 def main(argv):
     parser = argparse.ArgumentParser(
         description="Offline v0.2 black-box contract and witness oracle suite."
     )
     parser.add_argument("--bin", dest="bin_path", default=None, help="Path to binary")
+    parser.add_argument(
+        "--coercion",
+        action="store_true",
+        help="Run coercion diagnostics suite only",
+    )
     args = parser.parse_args(argv)
 
     repo_root = Path(__file__).resolve().parent.parent
@@ -426,14 +528,20 @@ def main(argv):
         return 1
 
     try:
+        if args.coercion:
+            coercion_count = run_coercion_contract(bin_path)
+            print(f"PASS ddl-query-typecheck v2 coercion cases={coercion_count}")
+            return 0
         oracle_count = run_pg14_witness_oracle(bin_path)
         check_count = run_check_contract(bin_path)
+        coercion_count = run_coercion_contract(bin_path)
     except V2ContractError as exc:
         print(f"FAIL {exc}", file=sys.stderr)
         return 1
 
     print(
-        f"PASS ddl-query-typecheck v2 contract oracle={oracle_count} check_cases={check_count}"
+        f"PASS ddl-query-typecheck v2 contract oracle={oracle_count} "
+        f"check_cases={check_count} coercion_cases={coercion_count}"
     )
     return 0
 

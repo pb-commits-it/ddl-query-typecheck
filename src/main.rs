@@ -90,6 +90,7 @@ fn run_v2_check(args: &[OsString]) -> ExitCode {
     let mut artifact_override: Option<String> = None;
     let mut max_depth = DEFAULT_MAX_DEPTH;
     let mut max_bytes = DEFAULT_MAX_BYTES;
+    let mut strict_coercion = false;
 
     let mut idx = 0usize;
     while idx < args.len() {
@@ -126,6 +127,9 @@ fn run_v2_check(args: &[OsString]) -> ExitCode {
                     Some("json") => {}
                     _ => return ExitCode::from(2),
                 }
+            }
+            "--strict-coercion" => {
+                strict_coercion = true;
             }
             "--max-depth" => {
                 idx += 1;
@@ -185,10 +189,11 @@ fn run_v2_check(args: &[OsString]) -> ExitCode {
                 artifact,
                 max_depth,
                 max_bytes,
+                strict_coercion,
             },
         ),
         Ok(BoundedRead::LimitExceeded(prefix)) => {
-            make_input_limit_result(&artifact, &prefix, max_bytes)
+            make_input_limit_result(&artifact, &prefix, max_bytes, strict_coercion)
         }
         Err(_) => return ExitCode::from(2),
     };

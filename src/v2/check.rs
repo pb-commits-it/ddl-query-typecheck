@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::v2::ast::{
-    CheckDocument, CmpOp, ColDef, DdlStmt, DefaultExpr, Expr, Ident, JoinKind, Literal, ScalarType,
-    SelectItem, SelectQuery, UnaryOp,
+    CheckDocument, CmpOp, ColDef, DdlStmt, DefaultExpr, Expr, Ident, JoinKind, Literal, MulOp,
+    ScalarType, SelectItem, SelectQuery, UnaryOp,
 };
+use crate::v2::coercion::{CoercionSink, CompareSite};
 use crate::v2::span::{Diagnostic, LineIndex, RawSpan, RuleTier, Severity};
 
 pub const MAX_TABLES: usize = 256;
@@ -632,12 +633,17 @@ pub fn check_document(
     input: &[u8],
     artifact: &str,
     max_depth: usize,
-) -> DiagResult<Vec<OutputCol>> {
+) -> DiagResult<(Vec<OutputCol>, Vec<Diagnostic>)> {
     let mut catalog = SchemaCatalog::default();
     for ddl in &doc.ddls {
         apply_ddl(&mut catalog, ddl, line_index, input, artifact, false)?;
     }
-    check_query_against_catalog(&catalog, &doc.query, line_index, input, artifact, max_depth)
+    let mut sink = CoercionSink::new(line_index, input, artifact);
+    sink.check_ddl_defaults(&doc.ddls);
+    let cols = check_query_with_sink(
+        &catalog, &doc.query, line_index, input, artifact, max_depth, &mut sink,
+    )?;
+    Ok((cols, sink.into_diagnostics()))
 }
 
 pub fn check_query_against_catalog(
@@ -647,6 +653,22 @@ pub fn check_query_against_catalog(
     input: &[u8],
     artifact: &str,
     max_depth: usize,
+) -> DiagResult<(Vec<OutputCol>, Vec<Diagnostic>)> {
+    let mut sink = CoercionSink::new(line_index, input, artifact);
+    let cols = check_query_with_sink(
+        catalog, query, line_index, input, artifact, max_depth, &mut sink,
+    )?;
+    Ok((cols, sink.into_diagnostics()))
+}
+
+fn check_query_with_sink<'a>(
+    catalog: &'a SchemaCatalog,
+    query: &SelectQuery,
+    line_index: &'a LineIndex,
+    input: &'a [u8],
+    artifact: &'a str,
+    max_depth: usize,
+    coercion: &mut CoercionSink<'a>,
 ) -> DiagResult<Vec<OutputCol>> {
     let mut checker = QueryChecker {
         base_catalog: catalog,
@@ -655,17 +677,19 @@ pub fn check_query_against_catalog(
         artifact,
         depth: 0,
         max_depth,
+        coercion,
     };
     checker.check_query(query, &BTreeMap::new(), false)
 }
 
-struct QueryChecker<'a> {
+struct QueryChecker<'a, 'b> {
     base_catalog: &'a SchemaCatalog,
     line_index: &'a LineIndex,
     input: &'a [u8],
     artifact: &'a str,
     depth: usize,
     max_depth: usize,
+    coercion: &'b mut CoercionSink<'a>,
 }
 
 #[derive(Clone, Copy)]
@@ -675,12 +699,13 @@ struct ExprCtx<'a> {
     allow_win: bool,
     in_agg: bool,
     in_win: bool,
+    in_join_on: bool,
     is_grouped: bool,
     grouped_cols: &'a BTreeSet<(usize, usize)>,
     output_aliases: Option<&'a BTreeMap<String, (ScalarType, bool)>>,
 }
 
-impl<'a> QueryChecker<'a> {
+impl<'a> QueryChecker<'a, '_> {
     fn err(
         &self,
         rule_id: &'static str,
@@ -837,6 +862,7 @@ impl<'a> QueryChecker<'a> {
                         allow_win: false,
                         in_agg: false,
                         in_win: false,
+                        in_join_on: true,
                         is_grouped: false,
                         grouped_cols: &empty_group,
                         output_aliases: None,
@@ -899,6 +925,7 @@ impl<'a> QueryChecker<'a> {
                 allow_win: false,
                 in_agg: false,
                 in_win: false,
+                in_join_on: false,
                 is_grouped: false,
                 grouped_cols: &empty_group,
                 output_aliases: None,
@@ -959,6 +986,7 @@ impl<'a> QueryChecker<'a> {
                 allow_win: false,
                 in_agg: false,
                 in_win: false,
+                in_join_on: false,
                 is_grouped: false,
                 grouped_cols: &empty_group,
                 output_aliases: None,
@@ -979,6 +1007,7 @@ impl<'a> QueryChecker<'a> {
                 allow_win: false,
                 in_agg: false,
                 in_win: false,
+                in_join_on: false,
                 is_grouped,
                 grouped_cols: &grouped_cols,
                 output_aliases: None,
@@ -1004,6 +1033,7 @@ impl<'a> QueryChecker<'a> {
             allow_win: true,
             in_agg: false,
             in_win: false,
+            in_join_on: false,
             is_grouped,
             grouped_cols: &grouped_cols,
             output_aliases: None,
@@ -1144,6 +1174,7 @@ impl<'a> QueryChecker<'a> {
                 allow_win: true,
                 in_agg: false,
                 in_win: false,
+                in_join_on: false,
                 is_grouped,
                 grouped_cols: &grouped_cols,
                 output_aliases: Some(&alias_map),
@@ -1562,6 +1593,7 @@ impl<'a> QueryChecker<'a> {
                         *span,
                     ));
                 }
+                self.coercion.check_unary_not(inner, &t, *span);
                 Ok(ExprType {
                     ty: ScalarType::Bool,
                     never: t.never,
@@ -1581,6 +1613,7 @@ impl<'a> QueryChecker<'a> {
                         first.span(),
                     ));
                 }
+                let mut any_nullable = !acc.never;
                 for (_, rhs_expr) in rest {
                     let rhs = self.check_expr(rhs_expr, ctx)?;
                     if rhs.ty != ScalarType::Null && !rhs.ty.is_numeric() {
@@ -1594,6 +1627,9 @@ impl<'a> QueryChecker<'a> {
                             rhs_expr.span(),
                         ));
                     }
+                    any_nullable = any_nullable || !rhs.never;
+                    self.coercion
+                        .check_arithmetic_step(false, &acc, &rhs, *span);
                     let merged = resolve_numeric_pair(&acc, &rhs, *span, self)?;
                     acc = ExprType {
                         ty: merged,
@@ -1601,6 +1637,7 @@ impl<'a> QueryChecker<'a> {
                         lit_meta: None,
                     };
                 }
+                self.coercion.check_nullable_arithmetic(any_nullable, *span);
                 Ok(acc)
             }
             Expr::MulChain { first, rest, span } => {
@@ -1616,7 +1653,8 @@ impl<'a> QueryChecker<'a> {
                         first.span(),
                     ));
                 }
-                for (_, rhs_expr) in rest {
+                let mut any_nullable = !acc.never;
+                for (op, rhs_expr) in rest {
                     let rhs = self.check_expr(rhs_expr, ctx)?;
                     if rhs.ty != ScalarType::Null && !rhs.ty.is_numeric() {
                         return Err(self.err(
@@ -1629,6 +1667,10 @@ impl<'a> QueryChecker<'a> {
                             rhs_expr.span(),
                         ));
                     }
+                    any_nullable = any_nullable || !rhs.never;
+                    let is_div = *op == MulOp::Div;
+                    self.coercion
+                        .check_arithmetic_step(is_div, &acc, &rhs, *span);
                     let merged = resolve_numeric_pair(&acc, &rhs, *span, self)?;
                     acc = ExprType {
                         ty: merged,
@@ -1636,9 +1678,10 @@ impl<'a> QueryChecker<'a> {
                         lit_meta: None,
                     };
                 }
+                self.coercion.check_nullable_arithmetic(any_nullable, *span);
                 Ok(acc)
             }
-            Expr::ConcatChain { items, .. } => {
+            Expr::ConcatChain { items, span } => {
                 let mut all_never = true;
                 for item in items {
                     let t = self.check_expr(item, ctx)?;
@@ -1655,13 +1698,14 @@ impl<'a> QueryChecker<'a> {
                     }
                     all_never = all_never && t.never;
                 }
+                self.coercion.check_concat(!all_never, *span);
                 Ok(ExprType {
                     ty: ScalarType::Text { max_len: None },
                     never: all_never,
                     lit_meta: None,
                 })
             }
-            Expr::Compare { lhs, rhs, span, .. } => {
+            Expr::Compare { op, lhs, rhs, span } => {
                 let lt = self.check_expr(lhs, ctx)?;
                 let rt = self.check_expr(rhs, ctx)?;
                 if lt.ty != ScalarType::Null
@@ -1679,6 +1723,17 @@ impl<'a> QueryChecker<'a> {
                         *span,
                     ));
                 }
+                let lhs_is_col = matches!(unwrap_parens(lhs), Expr::ColRef { .. });
+                let rhs_is_col = matches!(unwrap_parens(rhs), Expr::ColRef { .. });
+                self.coercion.check_compare(&CompareSite {
+                    op: *op,
+                    lhs: &lt,
+                    rhs: &rt,
+                    lhs_is_col,
+                    rhs_is_col,
+                    in_join_on: ctx.in_join_on,
+                    span: *span,
+                });
                 Ok(ExprType {
                     ty: ScalarType::Bool,
                     never: lt.never && rt.never,
@@ -1735,6 +1790,7 @@ impl<'a> QueryChecker<'a> {
                         *span,
                     ));
                 }
+                self.coercion.check_cast(&src, *target, *span);
                 Ok(ExprType {
                     ty: *target,
                     never: src.never,
@@ -1753,14 +1809,21 @@ impl<'a> QueryChecker<'a> {
                 let mut acc_ty = ScalarType::Null;
                 let mut acc_lit: Option<LitMeta> = None;
                 let mut any_never = false;
+                let mut arg_types = Vec::with_capacity(args.len());
                 for arg in args {
                     let at = self.check_expr(arg, ctx)?;
                     any_never = any_never || at.never;
                     let merged =
                         merge_compatible_types(acc_ty, acc_lit.as_ref(), &at, arg.span(), self)?;
                     acc_ty = merged;
-                    acc_lit = if acc_ty == at.ty { at.lit_meta } else { None };
+                    acc_lit = if acc_ty == at.ty {
+                        at.lit_meta.clone()
+                    } else {
+                        None
+                    };
+                    arg_types.push((at, arg.span()));
                 }
+                self.coercion.check_coalesce(&arg_types, *span);
                 Ok(ExprType {
                     ty: acc_ty,
                     never: any_never,
@@ -1789,6 +1852,7 @@ impl<'a> QueryChecker<'a> {
                         *span,
                     ));
                 }
+                self.coercion.check_nullif(&t1, &t2, *span);
                 let res_ty = if t1.ty != ScalarType::Null {
                     t1.ty
                 } else {
@@ -1801,11 +1865,14 @@ impl<'a> QueryChecker<'a> {
                 })
             }
             Expr::Case {
-                whens, else_branch, ..
+                whens,
+                else_branch,
+                span,
             } => {
                 let mut acc_ty = ScalarType::Null;
                 let mut acc_lit: Option<LitMeta> = None;
                 let mut all_never = else_branch.is_some();
+                let mut branch_types = Vec::with_capacity(whens.len() + 1);
 
                 for (cond, then_e) in whens {
                     let ct = self.check_expr(cond, ctx)?;
@@ -1824,7 +1891,12 @@ impl<'a> QueryChecker<'a> {
                     all_never = all_never && tt.never;
                     acc_ty =
                         merge_compatible_types(acc_ty, acc_lit.as_ref(), &tt, then_e.span(), self)?;
-                    acc_lit = if acc_ty == tt.ty { tt.lit_meta } else { None };
+                    acc_lit = if acc_ty == tt.ty {
+                        tt.lit_meta.clone()
+                    } else {
+                        None
+                    };
+                    branch_types.push(tt);
                 }
 
                 if let Some(el) = else_branch {
@@ -1832,7 +1904,10 @@ impl<'a> QueryChecker<'a> {
                     all_never = all_never && et.never;
                     acc_ty =
                         merge_compatible_types(acc_ty, acc_lit.as_ref(), &et, el.span(), self)?;
+                    branch_types.push(et);
                 }
+
+                self.coercion.check_case_branches(&branch_types, *span);
 
                 Ok(ExprType {
                     ty: acc_ty,
@@ -1892,6 +1967,7 @@ impl<'a> QueryChecker<'a> {
                 allow_win: false,
                 in_agg: false,
                 in_win: true,
+                in_join_on: false,
                 is_grouped: ctx.is_grouped,
                 grouped_cols: ctx.grouped_cols,
                 output_aliases: None,
@@ -1930,6 +2006,7 @@ impl<'a> QueryChecker<'a> {
             allow_win: false,
             in_agg: true,
             in_win: ctx.in_win,
+            in_join_on: false,
             is_grouped: ctx.is_grouped,
             grouped_cols: ctx.grouped_cols,
             output_aliases: None,
@@ -2206,6 +2283,8 @@ impl<'a> QueryChecker<'a> {
                     args[2].span(),
                     self,
                 )?;
+                self.coercion
+                    .check_lag_lead_default(&val_t, &def_t, args[2].span());
                 // PostgreSQL leadlag_common returns NULL whenever offset is NULL, so result is
                 // non-null iff ALL THREE of (e, off, def) are non-null.
                 Ok(ExprType {
@@ -2257,7 +2336,7 @@ fn resolve_numeric_pair(
     a: &ExprType,
     b: &ExprType,
     span: RawSpan,
-    checker: &QueryChecker<'_>,
+    checker: &QueryChecker<'_, '_>,
 ) -> DiagResult<ScalarType> {
     if a.ty == ScalarType::Null {
         return Ok(b.ty);
@@ -2295,7 +2374,7 @@ fn merge_compatible_types(
     acc_lit: Option<&LitMeta>,
     next: &ExprType,
     span: RawSpan,
-    checker: &QueryChecker<'_>,
+    checker: &QueryChecker<'_, '_>,
 ) -> DiagResult<ScalarType> {
     if acc_ty == ScalarType::Null {
         return Ok(next.ty);

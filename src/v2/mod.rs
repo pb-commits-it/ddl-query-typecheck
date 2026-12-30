@@ -1,5 +1,6 @@
 pub mod ast;
 pub mod check;
+pub mod coercion;
 pub mod lex;
 pub mod parse;
 pub mod render_json;
@@ -20,6 +21,7 @@ pub struct CheckConfig {
     pub artifact: String,
     pub max_depth: usize,
     pub max_bytes: usize,
+    pub strict_coercion: bool,
 }
 
 impl Default for CheckConfig {
@@ -28,6 +30,7 @@ impl Default for CheckConfig {
             artifact: "stdin.sql".to_string(),
             max_depth: DEFAULT_MAX_DEPTH,
             max_bytes: DEFAULT_MAX_BYTES,
+            strict_coercion: false,
         }
     }
 }
@@ -37,6 +40,7 @@ pub struct CheckResult {
     pub artifact: String,
     pub ok: bool,
     pub analysis_complete: bool,
+    pub strict_coercion: bool,
     pub blocking_count: usize,
     pub total_diagnostics: usize,
     pub truncated: bool,
@@ -71,7 +75,12 @@ pub fn read_bounded<R: Read>(mut reader: R, max_bytes: usize) -> io::Result<Boun
     }
 }
 
-pub fn make_input_limit_result(artifact: &str, prefix: &[u8], max_bytes: usize) -> CheckResult {
+pub fn make_input_limit_result(
+    artifact: &str,
+    prefix: &[u8],
+    max_bytes: usize,
+    strict_coercion: bool,
+) -> CheckResult {
     let li = LineIndex::new(prefix);
     let span = li.resolve(prefix, RawSpan::point(prefix.len()));
     let diag = Diagnostic::new(
@@ -87,6 +96,7 @@ pub fn make_input_limit_result(artifact: &str, prefix: &[u8], max_bytes: usize) 
         artifact: artifact.to_string(),
         ok: false,
         analysis_complete: false,
+        strict_coercion,
         blocking_count: 1,
         total_diagnostics: 1,
         truncated: false,
@@ -100,7 +110,12 @@ pub fn check_sql(input: &[u8], cfg: &CheckConfig) -> CheckResult {
     let max_bytes = cfg.max_bytes.clamp(1, HARD_MAX_BYTES);
 
     if input.len() > max_bytes {
-        return make_input_limit_result(&cfg.artifact, &input[..max_bytes], max_bytes);
+        return make_input_limit_result(
+            &cfg.artifact,
+            &input[..max_bytes],
+            max_bytes,
+            cfg.strict_coercion,
+        );
     }
 
     let line_index = LineIndex::new(input);
@@ -144,7 +159,7 @@ pub fn check_sql(input: &[u8], cfg: &CheckConfig) -> CheckResult {
     };
 
     match check::check_document(&doc, &line_index, input, &cfg.artifact, max_depth) {
-        Ok(cols) => finish_check_result(cfg, cols, Vec::new()),
+        Ok((cols, warnings)) => finish_check_result(cfg, cols, warnings),
         Err(diag) => finish_check_result(cfg, Vec::new(), vec![*diag]),
     }
 }
@@ -154,6 +169,13 @@ fn finish_check_result(
     columns: Vec<OutputCol>,
     mut diagnostics: Vec<Diagnostic>,
 ) -> CheckResult {
+    if cfg.strict_coercion {
+        for diag in &mut diagnostics {
+            if diag.rule_id.starts_with("DQT3") {
+                diag.escalated = true;
+            }
+        }
+    }
     let is_blocking =
         |d: &Diagnostic| d.is_incomplete() || d.effective_severity() == Severity::Error;
     sort_diagnostics(&mut diagnostics, is_blocking);
@@ -168,6 +190,7 @@ fn finish_check_result(
         artifact: cfg.artifact.clone(),
         ok: blocking_count == 0 && analysis_complete,
         analysis_complete,
+        strict_coercion: cfg.strict_coercion,
         blocking_count,
         total_diagnostics,
         truncated,

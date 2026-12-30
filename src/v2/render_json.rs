@@ -89,9 +89,10 @@ pub fn render_check_json(res: &CheckResult) -> String {
     push_json_str(&mut out, &res.artifact);
     let _ = write!(
         out,
-        ",\"column_kind\":\"utf16CodeUnits\",\"ok\":{},\"analysis_complete\":{},\"gate\":{{\"blocking_count\":{},\"total_diagnostics\":{},\"truncated\":{}}},\"columns\":[",
+        ",\"column_kind\":\"utf16CodeUnits\",\"ok\":{},\"analysis_complete\":{},\"gate\":{{\"strict_coercion\":{},\"blocking_count\":{},\"total_diagnostics\":{},\"truncated\":{}}},\"columns\":[",
         res.ok,
         res.analysis_complete,
+        res.strict_coercion,
         res.blocking_count,
         res.total_diagnostics,
         res.truncated
