@@ -1,0 +1,442 @@
+#!/usr/bin/env python3
+"""Offline black-box contract harness and PostgreSQL 14+ witness oracle for v0.2."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+
+class V2ContractError(RuntimeError):
+    """Raised on any v0.2 contract violation."""
+
+
+def find_default_bin(repo_root):
+    env_target = os.environ.get("CARGO_TARGET_DIR")
+    candidates = []
+    if env_target:
+        t = Path(env_target)
+        candidates.append(t / "release" / "ddl-query-typecheck")
+        candidates.append(t / "debug" / "ddl-query-typecheck")
+    candidates.append(repo_root / "target" / "release" / "ddl-query-typecheck")
+    candidates.append(repo_root / "target" / "debug" / "ddl-query-typecheck")
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    raise V2ContractError("ddl-query-typecheck binary not found; pass --bin <path>")
+
+
+def run_bin(bin_path, args, stdin_bytes, timeout_s=10.0, stdout_file=None):
+    proc = subprocess.run(
+        [str(bin_path), *args],
+        input=stdin_bytes,
+        stdout=stdout_file if stdout_file is not None else subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=timeout_s,
+        check=False,
+    )
+    out = b"" if stdout_file is not None else proc.stdout
+    return proc.returncode, out, proc.stderr
+
+
+def ensure_ascii_json(label, out_bytes, err_bytes):
+    if err_bytes != b"":
+        raise V2ContractError(f"{label}: expected empty stderr, got {err_bytes!r}")
+    for idx, b in enumerate(out_bytes):
+        if b != 0x0A and not (0x20 <= b <= 0x7E):
+            raise V2ContractError(
+                f"{label}: non-ASCII byte 0x{b:02x} at offset {idx} in stdout"
+            )
+    if not out_bytes.endswith(b"\n"):
+        raise V2ContractError(f"{label}: stdout missing trailing newline")
+    try:
+        return json.loads(out_bytes.decode("ascii"))
+    except json.JSONDecodeError as exc:
+        raise V2ContractError(f"{label}: invalid JSON stdout: {exc}") from exc
+
+
+def expect_columns(label, bin_path, sql_bytes, expected_cols, extra_args=()):
+    rc, out, err = run_bin(bin_path, ["check", *extra_args], sql_bytes)
+    payload = ensure_ascii_json(label, out, err)
+    if rc != 0:
+        raise V2ContractError(f"{label}: expected rc=0, got {rc}: {payload!r}")
+    if payload.get("ok") is not True or payload.get("analysis_complete") is not True:
+        raise V2ContractError(f"{label}: unexpected ok/analysis_complete: {payload!r}")
+    if payload.get("column_kind") != "utf16CodeUnits":
+        raise V2ContractError(f"{label}: missing utf16CodeUnits column_kind: {payload!r}")
+    got = [(c["name"], c["type"], c["null"]) for c in payload.get("columns", [])]
+    if got != expected_cols:
+        raise V2ContractError(
+            f"{label}: column mismatch:\n  expected: {expected_cols!r}\n  got:      {got!r}"
+        )
+    # Repeat determinism proof
+    rc2, out2, err2 = run_bin(bin_path, ["check", *extra_args], sql_bytes)
+    if rc2 != rc or out2 != out or err2 != err:
+        raise V2ContractError(f"{label}: nondeterministic output across repeat runs")
+    return payload
+
+
+def expect_rule(label, bin_path, sql_bytes, rule_id, expect_complete=None, extra_args=()):
+    rc, out, err = run_bin(bin_path, ["check", *extra_args], sql_bytes)
+    payload = ensure_ascii_json(label, out, err)
+    if rc != 1:
+        raise V2ContractError(f"{label}: expected rc=1, got {rc}: {payload!r}")
+    diags = payload.get("diagnostics", [])
+    rules = [d["rule_id"] for d in diags]
+    if rule_id not in rules:
+        raise V2ContractError(f"{label}: expected rule {rule_id}, got {rules!r}: {payload!r}")
+    if expect_complete is not None and payload.get("analysis_complete") is not expect_complete:
+        raise V2ContractError(
+            f"{label}: expected analysis_complete={expect_complete}, got {payload.get('analysis_complete')!r}"
+        )
+    for d in diags:
+        sp = d["span"]
+        if sp["byte_offset"] + sp["byte_length"] > len(sql_bytes):
+            raise V2ContractError(f"{label}: out-of-bounds span {sp!r} for len={len(sql_bytes)}")
+    return payload
+
+
+# ---- Independent PostgreSQL 14+ Witness Oracle ----
+
+
+def oracle_lag(rows, val_key, off_val, def_val, has_def):
+    """Evaluate PostgreSQL 14+ LAG(e [, off [, def]]) over ordered rows."""
+    out = []
+    for idx in range(len(rows)):
+        off = off_val(rows[idx]) if callable(off_val) else off_val
+        if off is None:
+            # PostgreSQL leadlag_common returns NULL whenever offset evaluates to NULL.
+            out.append(None)
+        elif off < 0:
+            target = idx - off
+            if 0 <= target < len(rows):
+                out.append(rows[target][val_key])
+            else:
+                out.append(def_val if has_def else None)
+        else:
+            target = idx - off
+            if 0 <= target < len(rows):
+                out.append(rows[target][val_key])
+            else:
+                out.append(def_val if has_def else None)
+    return out
+
+
+def run_pg14_witness_oracle(bin_path):
+    """Cross-check nullability and PostgreSQL 14+ return types against executable bags."""
+    # World rows with deterministic ordering by id
+    rows = [
+        {"id": 1, "dept": "a", "off": 1, "v": 10, "pid": None},
+        {"id": 2, "dept": "a", "off": None, "v": 20, "pid": 1},
+        {"id": 3, "dept": "b", "off": 2, "v": 30, "pid": None},
+    ]
+
+    # 1. LAG witness cases: exact non-null, nullable-column offset, NULL-literal offset
+    lag_exact = oracle_lag(rows, "v", 1, 0, True)
+    lag_nullable_off = oracle_lag(rows, "v", lambda row: row["off"], 0, True)
+    lag_null_lit = oracle_lag(rows, "v", None, 0, True)
+
+    if any(x is None for x in lag_exact):
+        raise V2ContractError(f"oracle internal error: lag_exact had None: {lag_exact!r}")
+    if not any(x is None for x in lag_nullable_off):
+        raise V2ContractError(f"oracle internal error: lag_nullable_off expected None")
+    if not any(x is None for x in lag_null_lit):
+        raise V2ContractError(f"oracle internal error: lag_null_lit expected None")
+
+    sql_lag = (
+        "CREATE TABLE t (id INT NOT NULL, off INT, v INT NOT NULL, ts TIMESTAMPTZ NOT NULL);"
+        "WITH c AS (SELECT id, off, v, ts FROM t WHERE ts > TIMESTAMPTZ '2026-01-01 00:00:00Z') "
+        "SELECT id, "
+        "LAG(v, 1, 0) OVER (ORDER BY id) AS exact_prev, "
+        "LAG(v, off, 0) OVER (ORDER BY id) AS nullable_off_prev, "
+        "LAG(v, NULL, 0) OVER (ORDER BY id) AS null_lit_prev, "
+        "LAG(v, 1, 0.5) OVER (ORDER BY id) AS promoted_prev "
+        "FROM c;"
+    ).encode("ascii")
+    expect_columns(
+        "oracle-lag",
+        bin_path,
+        sql_lag,
+        [
+            ("id", "int", "never"),
+            ("exact_prev", "int", "never"),
+            ("nullable_off_prev", "int", "maybe"),
+            ("null_lit_prev", "int", "maybe"),
+            ("promoted_prev", "numeric", "never"),
+        ],
+    )
+
+    # 2. Window aggregate over ungrouped query (must not trigger DQT112)
+    sql_win_agg = (
+        "CREATE TABLE t (id INT NOT NULL, dept TEXT NOT NULL, v INT NOT NULL);"
+        "SELECT id, COUNT(*) OVER () AS n, SUM(v) OVER (PARTITION BY dept) AS ds FROM t;"
+    ).encode("ascii")
+    expect_columns(
+        "oracle-window-agg",
+        bin_path,
+        sql_win_agg,
+        [
+            ("id", "int", "never"),
+            ("n", "bigint", "never"),
+            ("ds", "bigint", "never"),
+        ],
+    )
+
+    # 3. Self-join + WHERE narrowing witness (only a.pid narrowed, not b.pid)
+    left_rows = rows
+    right_rows = rows
+    joined = [
+        (a, b)
+        for a in left_rows
+        for b in right_rows
+        if a["id"] == b["id"] and a["pid"] is not None
+    ]
+    # Also test a world where b.pid IS NULL while a.pid IS NOT NULL
+    world2 = [
+        {"id": 1, "grp": 1, "pid": 10},
+        {"id": 2, "grp": 1, "pid": None},
+    ]
+    sj_world2 = [
+        (a, b)
+        for a in world2
+        for b in world2
+        if a["grp"] == b["grp"] and a["pid"] is not None
+    ]
+    if any(a["pid"] is None for a, _ in sj_world2):
+        raise V2ContractError("oracle internal error: a.pid was None after filter")
+    if not any(b["pid"] is None for _, b in sj_world2):
+        raise V2ContractError("oracle internal error: b.pid expected None in witness")
+    _ = joined
+
+    sql_sj = (
+        "CREATE TABLE t (id INT NOT NULL, grp INT NOT NULL, pid INT);"
+        "SELECT a.pid AS ap, b.pid AS bp "
+        "FROM t AS a JOIN t AS b ON a.grp = b.grp "
+        "WHERE a.pid IS NOT NULL;"
+    ).encode("ascii")
+    expect_columns(
+        "oracle-self-join-where",
+        bin_path,
+        sql_sj,
+        [("ap", "int", "never"), ("bp", "int", "maybe")],
+    )
+
+    # 4. CTE shadowing & non-recursive self-reference
+    sql_cte = (
+        "CREATE TABLE t (id INT NOT NULL, v INT);"
+        "WITH t AS (SELECT id, v FROM t WHERE v IS NOT NULL) "
+        "SELECT id, v FROM t;"
+    ).encode("ascii")
+    expect_columns(
+        "oracle-cte-shadow",
+        bin_path,
+        sql_cte,
+        [("id", "int", "never"), ("v", "int", "never")],
+    )
+
+    # 5. RIGHT / FULL / CROSS JOIN nullability witness
+    sql_joins = (
+        "CREATE TABLE a (id INT NOT NULL, av INT NOT NULL);"
+        "CREATE TABLE b (id INT NOT NULL, bv INT NOT NULL);"
+        "CREATE TABLE c (id INT NOT NULL, cv INT NOT NULL);"
+        "SELECT a.av AS aa, b.bv AS bb, c.cv AS cc "
+        "FROM a RIGHT JOIN b ON a.id = b.id CROSS JOIN c;"
+    ).encode("ascii")
+    expect_columns(
+        "oracle-right-cross-join",
+        bin_path,
+        sql_joins,
+        [
+            ("aa", "int", "maybe"),
+            ("bb", "int", "never"),
+            ("cc", "int", "never"),
+        ],
+    )
+
+    sql_full = (
+        "CREATE TABLE a (id INT NOT NULL, av INT NOT NULL);"
+        "CREATE TABLE b (id INT NOT NULL, bv INT NOT NULL);"
+        "SELECT a.av AS aa, b.bv AS bb FROM a FULL OUTER JOIN b ON a.id = b.id;"
+    ).encode("ascii")
+    expect_columns(
+        "oracle-full-join",
+        bin_path,
+        sql_full,
+        [("aa", "int", "maybe"), ("bb", "int", "maybe")],
+    )
+
+    # 6. PostgreSQL 14+ aggregate return types & bare literal output types
+    sql_pg = (
+        "CREATE TABLE m (bi BIGINT NOT NULL, num NUMERIC(8, 2) NOT NULL, fl REAL NOT NULL);"
+        "SELECT SUM(bi) AS s_bi, AVG(bi) AS a_bi, AVG(fl) AS a_fl, "
+        "12.34 AS lit_dec, 'abc' AS lit_str, 1e3 AS lit_sci FROM m;"
+    ).encode("ascii")
+    expect_columns(
+        "oracle-pg14-types",
+        bin_path,
+        sql_pg,
+        [
+            ("s_bi", "numeric", "maybe"),
+            ("a_bi", "numeric", "maybe"),
+            ("a_fl", "double precision", "maybe"),
+            ("lit_dec", "numeric", "never"),
+            ("lit_str", "text", "never"),
+            ("lit_sci", "numeric", "never"),
+        ],
+    )
+
+    return 7
+
+
+def run_check_contract(bin_path):
+    cases = 0
+
+    # Fail-closed unsupported types (DQT119) & unsupported statements (DQT008)
+    expect_rule(
+        "unsupported-uuid",
+        bin_path,
+        b"CREATE TABLE t (id UUID); SELECT id FROM t;",
+        "DQT119",
+        expect_complete=False,
+    )
+    cases += 1
+
+    expect_rule(
+        "unsupported-begin",
+        bin_path,
+        b"BEGIN; CREATE TABLE t (id INT); SELECT id FROM t;",
+        "DQT008",
+        expect_complete=False,
+    )
+    cases += 1
+
+    expect_rule(
+        "unsupported-create-view",
+        bin_path,
+        b"CREATE VIEW v AS SELECT 1 AS x; SELECT x FROM v;",
+        "DQT008",
+        expect_complete=False,
+    )
+    cases += 1
+
+    # BigInt offset in LAG rejected (DQT109)
+    expect_rule(
+        "lag-bigint-offset",
+        bin_path,
+        b"CREATE TABLE t (id INT NOT NULL, bo BIGINT NOT NULL, v INT NOT NULL); SELECT LAG(v, bo, 0) OVER (ORDER BY id) AS p FROM t;",
+        "DQT109",
+        expect_complete=True,
+    )
+    cases += 1
+
+    # UTF-8 comment & string literal -> pure-ASCII JSON output + exact UTF-16 cols
+    utf8_sql = (
+        "-- \u00e9\u2603\U0001f600\n"
+        "CREATE TABLE t (id INT NOT NULL);\n"
+        "SELECT '\U0001f600' AS tag, missing_col FROM t;\n"
+    ).encode("utf-8")
+    payload = expect_rule("utf8-span-check", bin_path, utf8_sql, "DQT104", expect_complete=True)
+    sp = payload["diagnostics"][0]["span"]
+    if sp["start_line"] != 3:
+        raise V2ContractError(f"utf8-span-check: expected line 3, got {sp!r}")
+    if utf8_sql[sp["byte_offset"] : sp["byte_offset"] + sp["byte_length"]] != b"missing_col":
+        raise V2ContractError(f"utf8-span-check: byte slice mismatch: {sp!r}")
+    # "SELECT '" (8) + U+1F600 (2 UTF-16 units) + "' AS tag, " (10) = 20 -> col 21
+    if sp["start_col"] != 21:
+        raise V2ContractError(f"utf8-span-check: expected UTF-16 col 21, got {sp['start_col']}")
+    cases += 1
+
+    # CLI validation: --max-depth, --max-bytes, --artifact, --file /dev/zero
+    for lbl, bad_args in (
+        ("depth-0", ["check", "--max-depth", "0"]),
+        ("depth-129", ["check", "--max-depth", "129"]),
+        ("bytes-0", ["check", "--max-bytes", "0"]),
+        ("bytes-huge", ["check", "--max-bytes", "1048577"]),
+        ("bad-artifact-space", ["check", "--artifact", "a b.sql"]),
+        ("bad-artifact-pct", ["check", "--artifact", "a%2G.sql"]),
+    ):
+        rc, out, err = run_bin(bin_path, bad_args, b"SELECT 1 AS x;")
+        if rc != 2 or out != b"" or err != b"":
+            raise V2ContractError(
+                f"{lbl}: expected rc=2 empty out/err, got rc={rc} out={out!r} err={err!r}"
+            )
+        cases += 1
+
+    # --artifact URI preserved without double-encoding '%'
+    p_uri = expect_columns(
+        "artifact-uri-preserve",
+        bin_path,
+        b"SELECT 1 AS x;",
+        [("x", "int", "never")],
+        extra_args=("--artifact", "dir/my%20file.sql"),
+    )
+    if p_uri["artifact"] != "dir/my%20file.sql":
+        raise V2ContractError(f"artifact-uri-preserve: got {p_uri['artifact']!r}")
+    cases += 1
+
+    # Bounded file read on --file /dev/zero -> DQT001
+    dev_zero = Path("/dev/zero")
+    if dev_zero.exists():
+        rc, out, err = run_bin(
+            bin_path, ["check", "--max-bytes", "64", "--file", "/dev/zero"], b""
+        )
+        p_zero = ensure_ascii_json("file-dev-zero", out, err)
+        if rc != 1 or p_zero["diagnostics"][0]["rule_id"] != "DQT001":
+            raise V2ContractError(f"file-dev-zero: unexpected rc={rc} payload={p_zero!r}")
+        cases += 1
+
+    # --file with special characters -> RFC 3986 percent-encoded URI
+    with tempfile.TemporaryDirectory() as tmpdir:
+        special = Path(tmpdir) / "q#1 100%.sql"
+        special.write_bytes(b"SELECT 1 AS x;")
+        rc, out, err = run_bin(bin_path, ["check", "--file", str(special)], b"")
+        p_sp = ensure_ascii_json("file-special-uri", out, err)
+        if rc != 0 or not p_sp["artifact"].endswith("/q%231%20100%25.sql"):
+            raise V2ContractError(f"file-special-uri: unexpected rc={rc} artifact={p_sp.get('artifact')!r}")
+        cases += 1
+
+    # /dev/full stdout write failure in v2 check mode -> exit 2, empty stderr
+    dev_full = Path("/dev/full")
+    if dev_full.exists():
+        with dev_full.open("wb") as sink:
+            rc, _, err = run_bin(
+                bin_path, ["check"], b"SELECT 1 AS x;", stdout_file=sink
+            )
+        if rc != 2 or err != b"":
+            raise V2ContractError(f"dev-full-v2: expected rc=2 err=b'', got rc={rc} err={err!r}")
+        cases += 1
+
+    return cases
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(
+        description="Offline v0.2 black-box contract and witness oracle suite."
+    )
+    parser.add_argument("--bin", dest="bin_path", default=None, help="Path to binary")
+    args = parser.parse_args(argv)
+
+    repo_root = Path(__file__).resolve().parent.parent
+    bin_path = Path(args.bin_path).resolve() if args.bin_path else find_default_bin(repo_root)
+    if not bin_path.is_file():
+        print(f"FAIL binary not found: {bin_path}", file=sys.stderr)
+        return 1
+
+    try:
+        oracle_count = run_pg14_witness_oracle(bin_path)
+        check_count = run_check_contract(bin_path)
+    except V2ContractError as exc:
+        print(f"FAIL {exc}", file=sys.stderr)
+        return 1
+
+    print(
+        f"PASS ddl-query-typecheck v2 contract oracle={oracle_count} check_cases={check_count}"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
