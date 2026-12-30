@@ -2,6 +2,7 @@ pub mod ast;
 pub mod check;
 pub mod coercion;
 pub mod lex;
+pub mod migrate;
 pub mod parse;
 pub mod render_json;
 pub mod span;

@@ -1,6 +1,7 @@
 use std::fmt::Write as _;
 
 use crate::v2::check::OutputCol;
+use crate::v2::migrate::MigrateResult;
 use crate::v2::span::Diagnostic;
 use crate::v2::CheckResult;
 
@@ -102,6 +103,70 @@ pub fn render_check_json(res: &CheckResult) -> String {
             out.push(',');
         }
         push_column_json(&mut out, col);
+    }
+    out.push_str("],\"diagnostics\":[");
+    for (idx, diag) in res.diagnostics.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        push_diagnostic_json(&mut out, diag);
+    }
+    out.push_str("]}\n");
+    out
+}
+
+pub fn render_migrate_json(res: &MigrateResult) -> String {
+    let mut out = String::with_capacity(512);
+    out.push_str(
+        "{\"schema_version\":2,\"mode\":\"migrate\",\"dialect\":\"postgresql-14\",\"schema_name\":",
+    );
+    push_json_str(&mut out, &res.schema_name);
+    let _ = write!(
+        out,
+        ",\"column_kind\":\"utf16CodeUnits\",\"ok\":{},\"analysis_complete\":{},\"gate\":{{\"fail_on\":",
+        res.ok, res.analysis_complete
+    );
+    push_json_str(&mut out, res.fail_on.as_str());
+    let _ = write!(
+        out,
+        ",\"strict_coercion\":{},\"dual_read\":{},\"blocking_count\":{},\"total_diagnostics\":{},\"truncated\":{}}},\"steps\":[",
+        res.strict_coercion,
+        res.dual_read,
+        res.blocking_count,
+        res.total_diagnostics,
+        res.truncated
+    );
+    for (idx, step) in res.steps.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"step_id\":");
+        push_json_str(&mut out, &step.step_id);
+        out.push_str(",\"artifact\":");
+        push_json_str(&mut out, &step.artifact);
+        let _ = write!(
+            out,
+            ",\"compatible\":{},\"blocking_count\":{},\"warning_count\":{}}}",
+            step.compatible, step.blocking_count, step.warning_count
+        );
+    }
+    out.push_str("],\"queries\":[");
+    for (idx, q) in res.queries.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"query_id\":");
+        push_json_str(&mut out, &q.query_id);
+        out.push_str(",\"artifact\":");
+        push_json_str(&mut out, &q.artifact);
+        let _ = write!(out, ",\"compatible\":{},\"final_columns\":[", q.compatible);
+        for (c_idx, col) in q.final_columns.iter().enumerate() {
+            if c_idx > 0 {
+                out.push(',');
+            }
+            push_column_json(&mut out, col);
+        }
+        out.push_str("]}");
     }
     out.push_str("],\"diagnostics\":[");
     for (idx, diag) in res.diagnostics.iter().enumerate() {

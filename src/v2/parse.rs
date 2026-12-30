@@ -165,6 +165,35 @@ pub fn parse_single_query(
     Ok((query, parser.ast_nodes))
 }
 
+pub fn parse_query_list(
+    tokens: &[Token],
+    max_depth: usize,
+    max_ast_nodes: usize,
+) -> Result<Vec<(SelectQuery, usize)>, ParseError> {
+    let mut parser = Parser::new(tokens, max_depth, max_ast_nodes);
+    let mut queries = Vec::new();
+    while !parser.at_eof() {
+        if !parser.is_query_start() {
+            if parser.is_unsupported_stmt_start() || parser.is_ddl_start() {
+                return Err(ParseError::unsupported_stmt(
+                    "expected SELECT/WITH query, found non-query statement",
+                    parser.peek().span,
+                ));
+            }
+            return Err(ParseError::syntax(
+                "expected SELECT or WITH",
+                parser.peek().span,
+            ));
+        }
+        let before = parser.ast_nodes;
+        let query = parser.parse_select_query()?;
+        parser.expect_semi()?;
+        let used = parser.ast_nodes.saturating_sub(before).max(1);
+        queries.push((query, used));
+    }
+    Ok(queries)
+}
+
 struct Parser<'a> {
     tokens: &'a [Token],
     pos: usize,

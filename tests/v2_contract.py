@@ -509,6 +509,130 @@ def run_coercion_contract(bin_path):
     return cases
 
 
+def run_migrate_contract(bin_path):
+    cases = 0
+
+    # 1. Safe expand with SELECT * -> exit 0 default (DQT215 warning), exit 1 under --dual-read
+    expand_bundle = (
+        "-- @schema app\n"
+        "CREATE TABLE users (id INT NOT NULL, email TEXT NOT NULL);\n"
+        "-- @migration 001_expand\n"
+        "ALTER TABLE users ADD COLUMN bio TEXT;\n"
+        "ALTER TABLE users ADD COLUMN rank_score INT NOT NULL DEFAULT 0;\n"
+        "-- @query all_users\n"
+        "SELECT * FROM users;\n"
+    ).encode("ascii")
+    rc, out, err = run_bin(bin_path, ["migrate"], expand_bundle)
+    p = ensure_ascii_json("migrate-safe-expand", out, err)
+    if rc != 0 or p["ok"] is not True or [d["rule_id"] for d in p["diagnostics"]] != ["DQT215"]:
+        raise V2ContractError(f"migrate-safe-expand: rc={rc} payload={p!r}")
+    cases += 1
+
+    rc_dr, out_dr, err_dr = run_bin(bin_path, ["migrate", "--dual-read"], expand_bundle)
+    p_dr = ensure_ascii_json("migrate-dual-read", out_dr, err_dr)
+    if rc_dr != 1 or p_dr["ok"] is not False or p_dr["diagnostics"][0]["escalated"] is not True:
+        raise V2ContractError(f"migrate-dual-read: rc={rc_dr} payload={p_dr!r}")
+    cases += 1
+
+    # 2. Lossy NUMERIC -> DOUBLE PRECISION -> blocking DQT205 (exit 1)
+    lossy_bundle = (
+        "-- @schema app\n"
+        "CREATE TABLE ledger (amount NUMERIC(10, 2) NOT NULL);\n"
+        "-- @migration 001_lossy\n"
+        "ALTER TABLE ledger ALTER COLUMN amount TYPE DOUBLE PRECISION;\n"
+    ).encode("ascii")
+    rc_l, out_l, err_l = run_bin(bin_path, ["migrate"], lossy_bundle)
+    p_l = ensure_ascii_json("migrate-lossy-dqt205", out_l, err_l)
+    if rc_l != 1 or "DQT205" not in [d["rule_id"] for d in p_l["diagnostics"]]:
+        raise V2ContractError(f"migrate-lossy-dqt205: rc={rc_l} payload={p_l!r}")
+    cases += 1
+
+    # 3. BEGIN; -> always-blocking DQT008 even with --fail-on none
+    tx_bundle = (
+        "-- @schema app\n"
+        "CREATE TABLE t (id INT NOT NULL);\n"
+        "-- @migration 001_tx\n"
+        "BEGIN;\n"
+        "ALTER TABLE t ADD COLUMN x INT;\n"
+        "COMMIT;\n"
+    ).encode("ascii")
+    rc_t, out_t, err_t = run_bin(bin_path, ["migrate", "--fail-on", "none"], tx_bundle)
+    p_t = ensure_ascii_json("migrate-tx-dqt008", out_t, err_t)
+    if rc_t != 1 or p_t["analysis_complete"] is not False or p_t["diagnostics"][0]["rule_id"] != "DQT008":
+        raise V2ContractError(f"migrate-tx-dqt008: rc={rc_t} payload={p_t!r}")
+    cases += 1
+
+    # 4. Malformed bundle -> DQT009
+    rc_m, out_m, err_m = run_bin(bin_path, ["migrate"], b"CREATE TABLE t (id INT);")
+    p_m = ensure_ascii_json("migrate-malformed-dqt009", out_m, err_m)
+    if rc_m != 1 or p_m["diagnostics"][0]["rule_id"] != "DQT009":
+        raise V2ContractError(f"migrate-malformed-dqt009: rc={rc_m} payload={p_m!r}")
+    cases += 1
+
+    # 5. --strict-coercion + --fail-on none -> exit 2
+    rc_bad, out_bad, err_bad = run_bin(
+        bin_path, ["migrate", "--strict-coercion", "--fail-on", "none"], expand_bundle
+    )
+    if rc_bad != 2 or out_bad != b"" or err_bad != b"":
+        raise V2ContractError(f"migrate-strict-none: expected rc=2, got {rc_bad}")
+    cases += 1
+
+    # 6. Multi-file directory natural sorting + symlink rejection + --artifact conflict
+    with tempfile.TemporaryDirectory() as tmpdir:
+        root = Path(tmpdir)
+        sp = root / "schema.sql"
+        mdir = root / "migs"
+        qp = root / "queries.sql"
+        mdir.mkdir()
+        sp.write_text("CREATE TABLE t (id INT NOT NULL);\n", encoding="ascii")
+        (mdir / "10_second.sql").write_text("ALTER TABLE t ADD COLUMN b INT;\n", encoding="ascii")
+        (mdir / "2_first.sql").write_text("ALTER TABLE t ADD COLUMN a INT;\n", encoding="ascii")
+        qp.write_text("SELECT id FROM t;\n", encoding="ascii")
+
+        rc_mf, out_mf, err_mf = run_bin(
+            bin_path,
+            ["migrate", "--schema", str(sp), "--migrations", str(mdir), "--queries", str(qp)],
+            b"",
+        )
+        p_mf = ensure_ascii_json("migrate-multifile", out_mf, err_mf)
+        steps = [s["step_id"] for s in p_mf["steps"]]
+        if rc_mf != 0 or steps != ["2_first", "10_second"]:
+            raise V2ContractError(f"migrate-multifile: rc={rc_mf} steps={steps!r} payload={p_mf!r}")
+        cases += 1
+
+        # --artifact conflict with multi-file -> exit 2
+        rc_cf, out_cf, err_cf = run_bin(
+            bin_path,
+            [
+                "migrate",
+                "--schema",
+                str(sp),
+                "--migrations",
+                str(mdir),
+                "--artifact",
+                "bundle.sql",
+            ],
+            b"",
+        )
+        if rc_cf != 2 or out_cf != b"" or err_cf != b"":
+            raise V2ContractError(f"migrate-artifact-conflict: expected rc=2, got {rc_cf}")
+        cases += 1
+
+        # Symlink inside --migrations dir -> exit 2
+        sym = mdir / "3_link.sql"
+        sym.symlink_to(mdir / "2_first.sql")
+        rc_sy, out_sy, err_sy = run_bin(
+            bin_path,
+            ["migrate", "--schema", str(sp), "--migrations", str(mdir)],
+            b"",
+        )
+        if rc_sy != 2 or out_sy != b"" or err_sy != b"":
+            raise V2ContractError(f"migrate-symlink-reject: expected rc=2, got {rc_sy}")
+        cases += 1
+
+    return cases
+
+
 def main(argv):
     parser = argparse.ArgumentParser(
         description="Offline v0.2 black-box contract and witness oracle suite."
@@ -518,6 +642,11 @@ def main(argv):
         "--coercion",
         action="store_true",
         help="Run coercion diagnostics suite only",
+    )
+    parser.add_argument(
+        "--migrate",
+        action="store_true",
+        help="Run migration analyzer suite only",
     )
     args = parser.parse_args(argv)
 
@@ -532,16 +661,22 @@ def main(argv):
             coercion_count = run_coercion_contract(bin_path)
             print(f"PASS ddl-query-typecheck v2 coercion cases={coercion_count}")
             return 0
+        if args.migrate:
+            migrate_count = run_migrate_contract(bin_path)
+            print(f"PASS ddl-query-typecheck v2 migrate cases={migrate_count}")
+            return 0
         oracle_count = run_pg14_witness_oracle(bin_path)
         check_count = run_check_contract(bin_path)
         coercion_count = run_coercion_contract(bin_path)
+        migrate_count = run_migrate_contract(bin_path)
     except V2ContractError as exc:
         print(f"FAIL {exc}", file=sys.stderr)
         return 1
 
     print(
         f"PASS ddl-query-typecheck v2 contract oracle={oracle_count} "
-        f"check_cases={check_count} coercion_cases={coercion_count}"
+        f"check_cases={check_count} coercion_cases={coercion_count} "
+        f"migrate_cases={migrate_count}"
     )
     return 0
 

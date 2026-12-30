@@ -28,6 +28,7 @@ pub enum TokenKind {
     Gt,
     Gte,
     Concat,
+    Directive { raw_kind: String, raw_rest: String },
     Eof,
 }
 
@@ -46,7 +47,7 @@ pub struct LexError {
 }
 
 pub fn lex(input: &[u8], max_depth: usize) -> Result<Vec<Token>, LexError> {
-    lex_with_limit(input, DEFAULT_MAX_TOKENS, max_depth)
+    lex_with_options(input, DEFAULT_MAX_TOKENS, max_depth, false)
 }
 
 pub fn lex_with_limit(
@@ -54,19 +55,42 @@ pub fn lex_with_limit(
     max_tokens: usize,
     max_depth: usize,
 ) -> Result<Vec<Token>, LexError> {
+    lex_with_options(input, max_tokens, max_depth, false)
+}
+
+pub fn lex_with_directives(
+    input: &[u8],
+    max_tokens: usize,
+    max_depth: usize,
+) -> Result<Vec<Token>, LexError> {
+    lex_with_options(input, max_tokens, max_depth, true)
+}
+
+pub fn lex_with_options(
+    input: &[u8],
+    max_tokens: usize,
+    max_depth: usize,
+    recognize_directives: bool,
+) -> Result<Vec<Token>, LexError> {
     let mut tokens = Vec::new();
     let mut i = 0usize;
+    let mut at_line_start = true;
 
     while i < input.len() {
         let b = input[i];
 
         // ASCII whitespace
         if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            if b == b'\n' {
+                at_line_start = true;
+            }
             i += 1;
             continue;
         }
 
-        // Line comment: `-- ...` (valid UTF-8 allowed inside comments)
+        // Line comment: `-- ...` (valid UTF-8 allowed inside comments).
+        // When `recognize_directives` is enabled, `-- @...` at line start outside strings
+        // and block comments is emitted as `TokenKind::Directive`.
         if b == b'-' && i + 1 < input.len() && input[i + 1] == b'-' {
             let start = i;
             i += 2;
@@ -74,6 +98,33 @@ pub fn lex_with_limit(
                 i += 1;
             }
             validate_utf8_slice(&input[start..i], start)?;
+            if recognize_directives && at_line_start {
+                let comment_body = std::str::from_utf8(&input[start + 2..i]).unwrap_or("");
+                let trimmed = comment_body.trim_start_matches([' ', '\t']);
+                if let Some(after_at) = trimmed.strip_prefix('@') {
+                    if tokens.len() >= max_tokens {
+                        return Err(LexError {
+                            rule_id: "DQT005",
+                            code: "budget_limit",
+                            message: format!("token count exceeded budget of {max_tokens}"),
+                            span: RawSpan::new(start, i - start),
+                        });
+                    }
+                    let trimmed_dir = after_at.trim_end_matches([' ', '\t', '\r']);
+                    let (raw_kind, raw_rest) = match trimmed_dir.find([' ', '\t']) {
+                        Some(pos) => (
+                            trimmed_dir[..pos].to_string(),
+                            trimmed_dir[pos..].trim_matches([' ', '\t']).to_string(),
+                        ),
+                        None => (trimmed_dir.to_string(), String::new()),
+                    };
+                    tokens.push(Token {
+                        kind: TokenKind::Directive { raw_kind, raw_rest },
+                        span: RawSpan::new(start, i - start),
+                    });
+                }
+            }
+            at_line_start = false;
             continue;
         }
 
@@ -112,8 +163,11 @@ pub fn lex_with_limit(
                 });
             }
             validate_utf8_slice(&input[open_start..i], open_start)?;
+            at_line_start = false;
             continue;
         }
+
+        at_line_start = false;
 
         if tokens.len() >= max_tokens {
             return Err(LexError {
