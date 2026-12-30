@@ -2,6 +2,7 @@ use crate::v2::ast::{CmpOp, ColDef, DdlStmt, Expr, Literal, ScalarType};
 use crate::v2::check::{
     classify_conversion, literal_fits_type, unwrap_parens, ConversionKind, ExprType, LitMeta,
 };
+use crate::v2::limits::with_depth;
 use crate::v2::span::{Diagnostic, LineIndex, RawSpan, RuleTier, Severity};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -387,6 +388,88 @@ impl<'a> CoercionSink<'a> {
         }
     }
 
+    /// Depth-guarded recursive AST verification helper used to audit coercion traversal bounds.
+    pub fn audit_expr_depth(expr: &Expr, max_depth: usize) -> Result<usize, RawSpan> {
+        fn walk(expr: &Expr, depth: &mut usize, max_depth: usize) -> Result<usize, RawSpan> {
+            with_depth(
+                depth,
+                max_depth,
+                || expr.span(),
+                |d| {
+                    let mut best = *d;
+                    match expr {
+                        Expr::Literal { .. } | Expr::ColRef { .. } => {}
+                        Expr::Paren { expr: e, .. }
+                        | Expr::Unary { expr: e, .. }
+                        | Expr::IsNull { expr: e, .. }
+                        | Expr::Cast { expr: e, .. } => {
+                            best = best.max(walk(e, d, max_depth)?);
+                        }
+                        Expr::AddChain { first, rest, .. } => {
+                            best = best.max(walk(first, d, max_depth)?);
+                            for (_, r) in rest {
+                                best = best.max(walk(r, d, max_depth)?);
+                            }
+                        }
+                        Expr::MulChain { first, rest, .. } => {
+                            best = best.max(walk(first, d, max_depth)?);
+                            for (_, r) in rest {
+                                best = best.max(walk(r, d, max_depth)?);
+                            }
+                        }
+                        Expr::ConcatChain { items, .. }
+                        | Expr::AndChain { items, .. }
+                        | Expr::OrChain { items, .. } => {
+                            for it in items {
+                                best = best.max(walk(it, d, max_depth)?);
+                            }
+                        }
+                        Expr::Compare { lhs, rhs, .. } => {
+                            best = best.max(walk(lhs, d, max_depth)?);
+                            best = best.max(walk(rhs, d, max_depth)?);
+                        }
+                        Expr::Coalesce { args, .. } => {
+                            for a in args {
+                                best = best.max(walk(a, d, max_depth)?);
+                            }
+                        }
+                        Expr::NullIf { first, second, .. } => {
+                            best = best.max(walk(first, d, max_depth)?);
+                            best = best.max(walk(second, d, max_depth)?);
+                        }
+                        Expr::Case {
+                            whens, else_branch, ..
+                        } => {
+                            for (c, t) in whens {
+                                best = best.max(walk(c, d, max_depth)?);
+                                best = best.max(walk(t, d, max_depth)?);
+                            }
+                            if let Some(eb) = else_branch {
+                                best = best.max(walk(eb, d, max_depth)?);
+                            }
+                        }
+                        Expr::FuncCall { args, over, .. } => {
+                            for a in args {
+                                best = best.max(walk(a, d, max_depth)?);
+                            }
+                            if let Some(win) = over {
+                                for p in &win.partition_by {
+                                    best = best.max(walk(p, d, max_depth)?);
+                                }
+                                for oi in &win.order_by {
+                                    best = best.max(walk(&oi.expr, d, max_depth)?);
+                                }
+                            }
+                        }
+                    }
+                    Ok(best)
+                },
+            )
+        }
+        let mut depth = 0usize;
+        walk(expr, &mut depth, max_depth)
+    }
+
     fn emit_pair_promotion(
         &mut self,
         a: &ExprType,
@@ -533,7 +616,7 @@ fn default_lit_meta(lit: &Literal, negated: bool) -> Option<LitMeta> {
             int_digits: *int_digits,
             scale: *scale,
         }),
-        Literal::Scientific { .. } => Some(LitMeta::Scientific),
+        Literal::Scientific => Some(LitMeta::Scientific),
         Literal::Text { char_len } => Some(LitMeta::Text {
             char_len: *char_len,
         }),

@@ -2,6 +2,7 @@ pub mod ast;
 pub mod check;
 pub mod coercion;
 pub mod lex;
+pub mod limits;
 pub mod migrate;
 pub mod parse;
 pub mod render_json;
@@ -9,16 +10,13 @@ pub mod render_sarif;
 pub mod rules;
 pub mod span;
 
-use std::io::{self, Read};
-
 use crate::v2::check::OutputCol;
+pub use crate::v2::limits::{
+    read_bounded, BoundedRead, DiagBudget, Limits, DEFAULT_MAX_BYTES, DEFAULT_MAX_DEPTH,
+    HARD_MAX_BYTES, HARD_MAX_DEPTH, MAX_AST_NODES_CHECK, MAX_DIAGNOSTICS,
+};
 use crate::v2::migrate::FailOn;
-use crate::v2::parse::{DEFAULT_MAX_DEPTH, HARD_MAX_DEPTH, MAX_AST_NODES_CHECK};
-use crate::v2::span::{sort_diagnostics, Diagnostic, LineIndex, RawSpan, RuleTier, Severity, Span};
-
-pub const DEFAULT_MAX_BYTES: usize = 262_144;
-pub const HARD_MAX_BYTES: usize = 1_048_576;
-pub const MAX_DIAGNOSTICS: usize = 1_024;
+use crate::v2::span::{sort_diagnostics, Diagnostic, LineIndex, RawSpan, RuleTier, Severity};
 
 #[derive(Debug, Clone)]
 pub struct CheckConfig {
@@ -53,33 +51,6 @@ pub struct CheckResult {
     pub truncated: bool,
     pub columns: Vec<OutputCol>,
     pub diagnostics: Vec<Diagnostic>,
-}
-
-pub enum BoundedRead {
-    Bytes(Vec<u8>),
-    LimitExceeded(Vec<u8>),
-}
-
-/// Read at most `max_bytes + 1` bytes from `reader` so unbounded streams like `/dev/zero`
-/// terminate immediately with `LimitExceeded`.
-pub fn read_bounded<R: Read>(mut reader: R, max_bytes: usize) -> io::Result<BoundedRead> {
-    let cap = max_bytes.saturating_add(1);
-    let mut buf = Vec::with_capacity(cap.min(65_536));
-    let mut chunk = [0u8; 8192];
-    loop {
-        let rem = cap - buf.len();
-        if rem == 0 {
-            buf.truncate(max_bytes);
-            return Ok(BoundedRead::LimitExceeded(buf));
-        }
-        let want = rem.min(chunk.len());
-        match reader.read(&mut chunk[..want]) {
-            Ok(0) => return Ok(BoundedRead::Bytes(buf)),
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
 }
 
 pub fn make_input_limit_result(
@@ -174,40 +145,6 @@ pub fn check_sql(input: &[u8], cfg: &CheckConfig) -> CheckResult {
     }
 }
 
-pub fn truncate_blocking_first(
-    diagnostics: &mut Vec<Diagnostic>,
-    default_artifact: &str,
-    max_diags: usize,
-) -> bool {
-    if diagnostics.len() <= max_diags {
-        return false;
-    }
-    let dropped = diagnostics.len() - max_diags.saturating_sub(1);
-    let artifact = diagnostics
-        .first()
-        .map_or_else(|| default_artifact.to_string(), |d| d.artifact.clone());
-    diagnostics.truncate(max_diags.saturating_sub(1));
-    diagnostics.push(Diagnostic::new(
-        "DQT007",
-        "diagnostic_limit",
-        Severity::Note,
-        RuleTier::Note,
-        format!(
-            "diagnostic output truncated to {max_diags} entries ({dropped} additional diagnostics omitted; blocking_count reflects untruncated set)"
-        ),
-        artifact,
-        Span {
-            byte_offset: 0,
-            byte_length: 0,
-            start_line: 1,
-            start_col: 1,
-            end_line: 1,
-            end_col: 1,
-        },
-    ));
-    true
-}
-
 fn finish_check_result(
     cfg: &CheckConfig,
     columns: Vec<OutputCol>,
@@ -234,7 +171,8 @@ fn finish_check_result(
     let analysis_complete = !diagnostics.iter().any(Diagnostic::is_incomplete);
     let blocking_count = diagnostics.iter().filter(|d| is_blocking(d)).count();
     let total_diagnostics = diagnostics.len();
-    let truncated = truncate_blocking_first(&mut diagnostics, &cfg.artifact, MAX_DIAGNOSTICS);
+    let truncated =
+        DiagBudget::truncate_blocking_first(&mut diagnostics, &cfg.artifact, MAX_DIAGNOSTICS);
     CheckResult {
         artifact: cfg.artifact.clone(),
         ok: blocking_count == 0 && analysis_complete,

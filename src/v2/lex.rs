@@ -1,7 +1,7 @@
+use crate::v2::limits::{MAX_TOKENS, MAX_WORD_BYTES};
 use crate::v2::span::RawSpan;
 
-pub const DEFAULT_MAX_TOKENS: usize = 32_768;
-pub const MAX_WORD_BYTES: usize = 64;
+pub const DEFAULT_MAX_TOKENS: usize = MAX_TOKENS;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenKind {

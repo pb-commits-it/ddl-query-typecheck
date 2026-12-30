@@ -6,18 +6,18 @@ use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use ddl_query_typecheck::v2::limits::{
+    read_bounded, BoundedRead, DEFAULT_MAX_BYTES, DEFAULT_MAX_DEPTH, HARD_MAX_BYTES,
+    HARD_MAX_DEPTH, MAX_MIGRATE_WORK_UNITS,
+};
 use ddl_query_typecheck::v2::migrate::{
     analyze_migration_bundle, analyze_migration_files, make_migrate_input_limit, FailOn,
-    MigrateConfig, MultiFileCliError, MAX_MIGRATE_WORK_UNITS,
+    MigrateConfig, MultiFileCliError,
 };
-use ddl_query_typecheck::v2::parse::{DEFAULT_MAX_DEPTH, HARD_MAX_DEPTH};
 use ddl_query_typecheck::v2::render_json::{render_check_json, render_migrate_json};
 use ddl_query_typecheck::v2::render_sarif::{render_check_sarif, render_migrate_sarif};
 use ddl_query_typecheck::v2::span::{encode_uri_path, validate_artifact_uri};
-use ddl_query_typecheck::v2::{
-    check_sql, make_input_limit_result, read_bounded, BoundedRead, CheckConfig, DEFAULT_MAX_BYTES,
-    HARD_MAX_BYTES,
-};
+use ddl_query_typecheck::v2::{check_sql, make_input_limit_result, CheckConfig};
 use ddl_query_typecheck::{check, parse, render};
 
 const LEGACY_MAX_INPUT_BYTES: usize = 16_384;

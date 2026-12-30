@@ -57,7 +57,7 @@ pub const RULES: &[RuleMeta] = &[
         short_desc: "Token, AST node, catalog, expansion, or work budget exceeded",
         default_level: Severity::Error,
         tier: RuleTier::Incomplete,
-        help_text: "Input exceeded a deterministic anti-DoS ceiling (tokens, AST nodes, tables, columns, CTEs, joins, expanded select items, migrations, queries, or migration work units). Analysis did not complete.",
+        help_text: "Input exceeded a deterministic anti-DoS ceiling (32768 tokens, 16384 check / 65536 migrate AST nodes, 256 tables, 128 cols/table, 32 CTEs, 16 joins, 256 expanded select items, 256 migrations, 256 queries, or 1048576 migration work units). Analysis did not complete.",
     },
     RuleMeta {
         id: "DQT006",

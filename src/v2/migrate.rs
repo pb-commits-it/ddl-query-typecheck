@@ -10,21 +10,15 @@ use crate::v2::check::{
 };
 use crate::v2::coercion::CoercionSink;
 use crate::v2::lex::{lex_with_directives, Token, TokenKind, DEFAULT_MAX_TOKENS};
-use crate::v2::parse::{
-    parse_ddl_statements, parse_query_list, parse_single_query, DEFAULT_MAX_DEPTH, HARD_MAX_DEPTH,
+use crate::v2::limits::{
+    read_bounded, BoundedRead, DiagBudget, MigrateWorkBudget, DEFAULT_MAX_BYTES, DEFAULT_MAX_DEPTH,
+    HARD_MAX_BYTES, HARD_MAX_DEPTH, MAX_AST_NODES_MIGRATE, MAX_DIAGNOSTICS, MAX_MIGRATE_WORK_UNITS,
+    MAX_MIGRATIONS, MAX_QUERIES,
 };
+use crate::v2::parse::{parse_ddl_statements, parse_query_list, parse_single_query};
 use crate::v2::span::{
     encode_uri_path, sort_diagnostics, Diagnostic, LineIndex, RawSpan, RuleTier, Severity, Span,
 };
-use crate::v2::{
-    read_bounded, truncate_blocking_first, BoundedRead, DEFAULT_MAX_BYTES, HARD_MAX_BYTES,
-    MAX_DIAGNOSTICS,
-};
-
-pub const MAX_MIGRATIONS: usize = 256;
-pub const MAX_QUERIES: usize = 256;
-pub const MAX_AST_NODES_MIGRATE: usize = 65_536;
-pub const MAX_MIGRATE_WORK_UNITS: usize = 1_048_576;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailOn {
@@ -1437,8 +1431,7 @@ fn replay_bundle(bundle: ParsedBundle, cfg: &MigrateConfig, max_depth: usize) ->
 
     // 5. Replay ordered steps M_1 .. M_k
     let mut step_reports: Vec<StepReport> = Vec::with_capacity(parsed_steps.len());
-    let mut work_units = 0usize;
-    let max_work = cfg.max_work_units.max(1);
+    let mut work_budget = MigrateWorkBudget::new(cfg.max_work_units);
 
     for (step_id, step_src_idx, ddls) in &parsed_steps {
         let step_src = &bundle.sources[*step_src_idx];
@@ -1480,8 +1473,7 @@ fn replay_bundle(bundle: ParsedBundle, cfg: &MigrateConfig, max_depth: usize) ->
 
         // Re-check every query Q_j against S_i and diff S_{i-1} -> S_i
         for (q_idx, pq) in parsed_queries.iter().enumerate() {
-            work_units = work_units.saturating_add(pq.ast_nodes);
-            if work_units > max_work {
+            if !work_budget.debit(pq.ast_nodes) {
                 let q_src = &bundle.sources[pq.source_idx];
                 let mut d = Diagnostic::new(
                     "DQT005",
@@ -1489,7 +1481,9 @@ fn replay_bundle(bundle: ParsedBundle, cfg: &MigrateConfig, max_depth: usize) ->
                     Severity::Error,
                     RuleTier::Incomplete,
                     format!(
-                        "migration analysis work budget exceeded ({work_units} > {max_work} units)"
+                        "migration analysis work budget exceeded ({} > {} units)",
+                        work_budget.used(),
+                        work_budget.max()
                     ),
                     &q_src.artifact,
                     q_src.eof_span(),
@@ -1998,7 +1992,8 @@ fn finish_migrate_result(
     let analysis_complete = !diagnostics.iter().any(Diagnostic::is_incomplete);
     let blocking_count = diagnostics.iter().filter(|d| is_blocking(d)).count();
     let total_diagnostics = diagnostics.len();
-    let truncated = truncate_blocking_first(&mut diagnostics, &cfg.artifact, MAX_DIAGNOSTICS);
+    let truncated =
+        DiagBudget::truncate_blocking_first(&mut diagnostics, &cfg.artifact, MAX_DIAGNOSTICS);
     MigrateResult {
         schema_name,
         ok: blocking_count == 0 && analysis_complete,

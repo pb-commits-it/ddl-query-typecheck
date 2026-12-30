@@ -62,21 +62,17 @@ pub struct Ident {
     pub span: RawSpan,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Literal {
     Int {
-        raw: String,
         val_i128: Option<i128>,
         int_digits: u16,
     },
     Decimal {
-        raw: String,
         int_digits: u16,
         scale: u16,
     },
-    Scientific {
-        raw: String,
-    },
+    Scientific,
     Bool(bool),
     Text {
         char_len: u32,
@@ -104,7 +100,7 @@ impl Literal {
                 }
                 None => ScalarType::Numeric { spec: None },
             },
-            Self::Decimal { .. } | Self::Scientific { .. } => ScalarType::Numeric { spec: None },
+            Self::Decimal { .. } | Self::Scientific => ScalarType::Numeric { spec: None },
             Self::Bool(_) => ScalarType::Bool,
             Self::Text { .. } => ScalarType::Text { max_len: None },
             Self::Timestamp => ScalarType::Timestamp,
@@ -324,7 +320,7 @@ pub enum Expr {
         name: Ident,
         star: bool,
         args: Vec<Expr>,
-        over: Option<WindowSpec>,
+        over: Option<Box<WindowSpec>>,
         span: RawSpan,
     },
 }
@@ -418,6 +414,82 @@ impl Expr {
             }
         }
     }
+}
+
+/// Compute expression AST height iteratively using an explicit heap stack.
+pub fn expr_height(root: &Expr) -> usize {
+    let mut stack: Vec<(&Expr, usize)> = vec![(root, 1)];
+    let mut max_h = 1usize;
+    while let Some((node, h)) = stack.pop() {
+        if h > max_h {
+            max_h = h;
+        }
+        let next = h + 1;
+        match node {
+            Expr::Literal { .. } | Expr::ColRef { .. } => {}
+            Expr::Paren { expr, .. }
+            | Expr::Unary { expr, .. }
+            | Expr::IsNull { expr, .. }
+            | Expr::Cast { expr, .. } => stack.push((expr, next)),
+            Expr::AddChain { first, rest, .. } => {
+                stack.push((first, next));
+                for (_, item) in rest {
+                    stack.push((item, next));
+                }
+            }
+            Expr::MulChain { first, rest, .. } => {
+                stack.push((first, next));
+                for (_, item) in rest {
+                    stack.push((item, next));
+                }
+            }
+            Expr::ConcatChain { items, .. }
+            | Expr::AndChain { items, .. }
+            | Expr::OrChain { items, .. } => {
+                for item in items {
+                    stack.push((item, next));
+                }
+            }
+            Expr::Compare { lhs, rhs, .. } => {
+                stack.push((lhs, next));
+                stack.push((rhs, next));
+            }
+            Expr::Coalesce { args, .. } => {
+                for a in args {
+                    stack.push((a, next));
+                }
+            }
+            Expr::NullIf { first, second, .. } => {
+                stack.push((first, next));
+                stack.push((second, next));
+            }
+            Expr::Case {
+                whens, else_branch, ..
+            } => {
+                for (c, t) in whens {
+                    stack.push((c, next));
+                    stack.push((t, next));
+                }
+                if let Some(eb) = else_branch {
+                    stack.push((eb, next));
+                }
+            }
+            Expr::FuncCall { args, over, .. } => {
+                for a in args {
+                    stack.push((a, next));
+                }
+                if let Some(win) = over {
+                    for pe in &win.partition_by {
+                        stack.push((pe, next));
+                    }
+                    for oi in &win.order_by {
+                        stack.push((&oi.expr, next));
+                    }
+                }
+            }
+        }
+    }
+    max_h
 }
 
 /// Iterative explicit-stack Drop so deep expression trees never overflow the call stack.

@@ -5,11 +5,10 @@ use crate::v2::ast::{
     ScalarType, SelectItem, SelectQuery, UnaryOp,
 };
 use crate::v2::coercion::{CoercionSink, CompareSite};
+use crate::v2::limits::{
+    with_depth as guard_depth, MAX_COLS_PER_TABLE, MAX_SELECT_ITEMS, MAX_TABLES,
+};
 use crate::v2::span::{Diagnostic, LineIndex, RawSpan, RuleTier, Severity};
-
-pub const MAX_TABLES: usize = 256;
-pub const MAX_COLS_PER_TABLE: usize = 128;
-pub const MAX_SELECT_ITEMS: usize = 256;
 
 pub type DiagResult<T> = Result<T, Box<Diagnostic>>;
 
@@ -733,20 +732,33 @@ impl<'a> QueryChecker<'a, '_> {
     where
         F: FnOnce(&mut Self) -> DiagResult<T>,
     {
-        if self.depth >= self.max_depth {
-            return Err(self.err(
-                "DQT004",
-                "depth_limit",
-                format!(
-                    "typecheck nesting exceeded maximum depth {}",
-                    self.max_depth
-                ),
-                span,
-            ));
-        }
-        self.depth += 1;
-        let res = f(self);
-        self.depth -= 1;
+        let max_depth = self.max_depth;
+        let line_index = self.line_index;
+        let input = self.input;
+        let artifact = self.artifact;
+        let mut depth = self.depth;
+        let res = guard_depth(
+            &mut depth,
+            max_depth,
+            || {
+                Box::new(Diagnostic::new(
+                    "DQT004",
+                    "depth_limit",
+                    Severity::Error,
+                    RuleTier::Incomplete,
+                    format!("typecheck nesting exceeded maximum depth {max_depth}"),
+                    artifact,
+                    line_index.resolve(input, span),
+                ))
+            },
+            |d| {
+                self.depth = *d;
+                let inner = f(self);
+                *d = self.depth;
+                inner
+            },
+        );
+        self.depth = depth;
         res
     }
 
@@ -867,7 +879,7 @@ impl<'a> QueryChecker<'a, '_> {
                         grouped_cols: &empty_group,
                         output_aliases: None,
                     };
-                    let on_ty = self.check_expr(on_expr, ctx)?;
+                    let on_ty = self.check_expr(on_expr, &ctx)?;
                     if on_ty.ty != ScalarType::Bool && on_ty.ty != ScalarType::Null {
                         return Err(self.err(
                             "DQT109",
@@ -930,7 +942,7 @@ impl<'a> QueryChecker<'a, '_> {
                 grouped_cols: &empty_group,
                 output_aliases: None,
             };
-            let wh_ty = self.check_expr(wh, ctx)?;
+            let wh_ty = self.check_expr(wh, &ctx)?;
             if wh_ty.ty != ScalarType::Bool && wh_ty.ty != ScalarType::Null {
                 return Err(self.err(
                     "DQT109",
@@ -992,7 +1004,7 @@ impl<'a> QueryChecker<'a, '_> {
                 output_aliases: None,
             };
             for ge in &query.group_by {
-                let _ = self.check_expr(ge, g_ctx)?;
+                let _ = self.check_expr(ge, &g_ctx)?;
                 if let Some((b_idx, c_idx)) = self.try_direct_col_ref(ge, &bindings)? {
                     grouped_cols.insert((b_idx, c_idx));
                 }
@@ -1012,7 +1024,7 @@ impl<'a> QueryChecker<'a, '_> {
                 grouped_cols: &grouped_cols,
                 output_aliases: None,
             };
-            let hav_ty = self.check_expr(hav, h_ctx)?;
+            let hav_ty = self.check_expr(hav, &h_ctx)?;
             if hav_ty.ty != ScalarType::Bool && hav_ty.ty != ScalarType::Null {
                 return Err(self.err(
                     "DQT109",
@@ -1118,7 +1130,7 @@ impl<'a> QueryChecker<'a, '_> {
                             *span,
                         ));
                     }
-                    let info = self.check_expr(expr, sel_ctx)?;
+                    let info = self.check_expr(expr, &sel_ctx)?;
                     if info.ty == ScalarType::Null {
                         return Err(self.err(
                             "DQT118",
@@ -1180,7 +1192,7 @@ impl<'a> QueryChecker<'a, '_> {
                 output_aliases: Some(&alias_map),
             };
             for oi in &query.order_by {
-                let _ = self.check_expr(&oi.expr, ob_ctx)?;
+                let _ = self.check_expr(&oi.expr, &ob_ctx)?;
             }
         }
 
@@ -1489,256 +1501,43 @@ impl<'a> QueryChecker<'a, '_> {
         })
     }
 
-    fn check_expr(&mut self, expr: &Expr, ctx: ExprCtx<'_>) -> DiagResult<ExprType> {
-        self.with_depth(expr.span(), |this| this.check_expr_inner(expr, ctx))
-    }
-
-    fn check_expr_inner(&mut self, expr: &Expr, ctx: ExprCtx<'_>) -> DiagResult<ExprType> {
-        match expr {
+    #[inline(never)]
+    fn check_expr(&mut self, expr: &Expr, ctx: &ExprCtx<'_>) -> DiagResult<ExprType> {
+        if self.depth >= self.max_depth {
+            return Err(self.err(
+                "DQT004",
+                "depth_limit",
+                format!(
+                    "typecheck nesting exceeded maximum depth {}",
+                    self.max_depth
+                ),
+                expr.span(),
+            ));
+        }
+        self.depth += 1;
+        let res = match expr {
             Expr::Literal { lit, .. } => Ok(literal_expr_type(lit, false)),
             Expr::ColRef {
                 qualifier,
                 col,
                 span,
-            } => {
-                if qualifier.is_none() {
-                    if let Some(aliases) = ctx.output_aliases {
-                        if let Some(&(ty, never)) = aliases.get(&col.name) {
-                            // Prefer bound column if present and unambiguous, else use alias
-                            if self.resolve_col(ctx.bindings, None, col).is_err() {
-                                return Ok(ExprType {
-                                    ty,
-                                    never,
-                                    lit_meta: None,
-                                });
-                            }
-                        }
-                    }
-                }
-                let (b_idx, c_idx) = self.resolve_col(ctx.bindings, qualifier.as_ref(), col)?;
-                if ctx.is_grouped && !ctx.in_agg && !ctx.grouped_cols.contains(&(b_idx, c_idx)) {
-                    return Err(self.err(
-                        "DQT112",
-                        "invalid_aggregate",
-                        format!(
-                            "column '{}.{}' must appear in GROUP BY clause or be used in an aggregate function",
-                            ctx.bindings[b_idx].visible, ctx.bindings[b_idx].cols[c_idx].name
-                        ),
-                        *span,
-                    ));
-                }
-                let c = &ctx.bindings[b_idx].cols[c_idx];
-                Ok(ExprType {
-                    ty: c.ty,
-                    never: c.fact_never,
-                    lit_meta: None,
-                })
-            }
+            } => self.check_col_ref(qualifier.as_ref(), col, *span, ctx),
             Expr::Paren { expr: inner, .. } => self.check_expr(inner, ctx),
             Expr::Unary {
                 op: UnaryOp::Neg,
                 expr: inner,
                 span,
-            } => {
-                // Handle negated numeric literals directly so `-2147483648` -> Int, `-9223372036854775808` -> BigInt
-                if let Expr::Literal { lit, .. } = inner.as_ref() {
-                    match lit {
-                        Literal::Int { .. }
-                        | Literal::Decimal { .. }
-                        | Literal::Scientific { .. } => {
-                            return Ok(literal_expr_type(lit, true));
-                        }
-                        _ => {}
-                    }
-                }
-                let t = self.check_expr(inner, ctx)?;
-                if t.ty == ScalarType::Null {
-                    return Ok(ExprType {
-                        ty: ScalarType::Null,
-                        never: false,
-                        lit_meta: None,
-                    });
-                }
-                if !t.ty.is_numeric() {
-                    return Err(self.err(
-                        "DQT110",
-                        "invalid_operator",
-                        format!(
-                            "unary '-' requires numeric operand, got '{}'",
-                            t.ty.display_name()
-                        ),
-                        *span,
-                    ));
-                }
-                Ok(ExprType {
-                    ty: t.ty,
-                    never: t.never,
-                    lit_meta: None,
-                })
-            }
+            } => self.check_unary_neg(inner, *span, ctx),
             Expr::Unary {
                 op: UnaryOp::Not,
                 expr: inner,
                 span,
-            } => {
-                let t = self.check_expr(inner, ctx)?;
-                if t.ty != ScalarType::Bool && t.ty != ScalarType::Null {
-                    return Err(self.err(
-                        "DQT110",
-                        "invalid_operator",
-                        format!(
-                            "unary NOT requires bool operand, got '{}'",
-                            t.ty.display_name()
-                        ),
-                        *span,
-                    ));
-                }
-                self.coercion.check_unary_not(inner, &t, *span);
-                Ok(ExprType {
-                    ty: ScalarType::Bool,
-                    never: t.never,
-                    lit_meta: None,
-                })
-            }
-            Expr::AddChain { first, rest, span } => {
-                let mut acc = self.check_expr(first, ctx)?;
-                if acc.ty != ScalarType::Null && !acc.ty.is_numeric() {
-                    return Err(self.err(
-                        "DQT110",
-                        "invalid_operator",
-                        format!(
-                            "arithmetic operator requires numeric operands, got '{}'",
-                            acc.ty.display_name()
-                        ),
-                        first.span(),
-                    ));
-                }
-                let mut any_nullable = !acc.never;
-                for (_, rhs_expr) in rest {
-                    let rhs = self.check_expr(rhs_expr, ctx)?;
-                    if rhs.ty != ScalarType::Null && !rhs.ty.is_numeric() {
-                        return Err(self.err(
-                            "DQT110",
-                            "invalid_operator",
-                            format!(
-                                "arithmetic operator requires numeric operands, got '{}'",
-                                rhs.ty.display_name()
-                            ),
-                            rhs_expr.span(),
-                        ));
-                    }
-                    any_nullable = any_nullable || !rhs.never;
-                    self.coercion
-                        .check_arithmetic_step(false, &acc, &rhs, *span);
-                    let merged = resolve_numeric_pair(&acc, &rhs, *span, self)?;
-                    acc = ExprType {
-                        ty: merged,
-                        never: acc.never && rhs.never,
-                        lit_meta: None,
-                    };
-                }
-                self.coercion.check_nullable_arithmetic(any_nullable, *span);
-                Ok(acc)
-            }
-            Expr::MulChain { first, rest, span } => {
-                let mut acc = self.check_expr(first, ctx)?;
-                if acc.ty != ScalarType::Null && !acc.ty.is_numeric() {
-                    return Err(self.err(
-                        "DQT110",
-                        "invalid_operator",
-                        format!(
-                            "arithmetic operator requires numeric operands, got '{}'",
-                            acc.ty.display_name()
-                        ),
-                        first.span(),
-                    ));
-                }
-                let mut any_nullable = !acc.never;
-                for (op, rhs_expr) in rest {
-                    let rhs = self.check_expr(rhs_expr, ctx)?;
-                    if rhs.ty != ScalarType::Null && !rhs.ty.is_numeric() {
-                        return Err(self.err(
-                            "DQT110",
-                            "invalid_operator",
-                            format!(
-                                "arithmetic operator requires numeric operands, got '{}'",
-                                rhs.ty.display_name()
-                            ),
-                            rhs_expr.span(),
-                        ));
-                    }
-                    any_nullable = any_nullable || !rhs.never;
-                    let is_div = *op == MulOp::Div;
-                    self.coercion
-                        .check_arithmetic_step(is_div, &acc, &rhs, *span);
-                    let merged = resolve_numeric_pair(&acc, &rhs, *span, self)?;
-                    acc = ExprType {
-                        ty: merged,
-                        never: acc.never && rhs.never,
-                        lit_meta: None,
-                    };
-                }
-                self.coercion.check_nullable_arithmetic(any_nullable, *span);
-                Ok(acc)
-            }
-            Expr::ConcatChain { items, span } => {
-                let mut all_never = true;
-                for item in items {
-                    let t = self.check_expr(item, ctx)?;
-                    if t.ty != ScalarType::Null && !t.ty.is_text() {
-                        return Err(self.err(
-                            "DQT110",
-                            "invalid_operator",
-                            format!(
-                                "string concatenation '||' requires text operands, got '{}'",
-                                t.ty.display_name()
-                            ),
-                            item.span(),
-                        ));
-                    }
-                    all_never = all_never && t.never;
-                }
-                self.coercion.check_concat(!all_never, *span);
-                Ok(ExprType {
-                    ty: ScalarType::Text { max_len: None },
-                    never: all_never,
-                    lit_meta: None,
-                })
-            }
+            } => self.check_unary_not(inner, *span, ctx),
+            Expr::AddChain { first, rest, span } => self.check_add_chain(first, rest, *span, ctx),
+            Expr::MulChain { first, rest, span } => self.check_mul_chain(first, rest, *span, ctx),
+            Expr::ConcatChain { items, span } => self.check_concat_chain(items, *span, ctx),
             Expr::Compare { op, lhs, rhs, span } => {
-                let lt = self.check_expr(lhs, ctx)?;
-                let rt = self.check_expr(rhs, ctx)?;
-                if lt.ty != ScalarType::Null
-                    && rt.ty != ScalarType::Null
-                    && common_type(lt.ty, rt.ty).is_none()
-                {
-                    return Err(self.err(
-                        "DQT109",
-                        "type_mismatch",
-                        format!(
-                            "cannot compare '{}' and '{}'",
-                            lt.ty.display_name(),
-                            rt.ty.display_name()
-                        ),
-                        *span,
-                    ));
-                }
-                let lhs_is_col = matches!(unwrap_parens(lhs), Expr::ColRef { .. });
-                let rhs_is_col = matches!(unwrap_parens(rhs), Expr::ColRef { .. });
-                self.coercion.check_compare(&CompareSite {
-                    op: *op,
-                    lhs: &lt,
-                    rhs: &rt,
-                    lhs_is_col,
-                    rhs_is_col,
-                    in_join_on: ctx.in_join_on,
-                    span: *span,
-                });
-                Ok(ExprType {
-                    ty: ScalarType::Bool,
-                    never: lt.never && rt.never,
-                    lit_meta: None,
-                })
+                self.check_compare_expr(*op, lhs, rhs, *span, ctx)
             }
             Expr::IsNull { expr: inner, .. } => {
                 let _ = self.check_expr(inner, ctx)?;
@@ -1749,182 +1548,502 @@ impl<'a> QueryChecker<'a, '_> {
                 })
             }
             Expr::AndChain { items, .. } | Expr::OrChain { items, .. } => {
-                let mut all_never = true;
-                for item in items {
-                    let t = self.check_expr(item, ctx)?;
-                    if t.ty != ScalarType::Bool && t.ty != ScalarType::Null {
-                        return Err(self.err(
-                            "DQT109",
-                            "type_mismatch",
-                            format!(
-                                "boolean logical operator requires bool operand, got '{}'",
-                                t.ty.display_name()
-                            ),
-                            item.span(),
-                        ));
-                    }
-                    all_never = all_never && t.never;
-                }
-                Ok(ExprType {
-                    ty: ScalarType::Bool,
-                    never: all_never,
-                    lit_meta: None,
-                })
+                self.check_logic_chain(items, ctx)
             }
             Expr::Cast {
                 expr: inner,
                 target,
                 span,
                 ..
-            } => {
-                let src = self.check_expr(inner, ctx)?;
-                if !is_valid_cast(src.ty, *target) {
-                    return Err(self.err(
-                        "DQT116",
-                        "invalid_cast",
-                        format!(
-                            "invalid CAST from '{}' to '{}'",
-                            src.ty.display_name(),
-                            target.display_name()
-                        ),
-                        *span,
-                    ));
-                }
-                self.coercion.check_cast(&src, *target, *span);
-                Ok(ExprType {
-                    ty: *target,
-                    never: src.never,
-                    lit_meta: None,
-                })
-            }
-            Expr::Coalesce { args, span } => {
-                if args.is_empty() {
-                    return Err(self.err(
-                        "DQT117",
-                        "invalid_arity",
-                        "COALESCE requires at least 1 argument".to_string(),
-                        *span,
-                    ));
-                }
-                let mut acc_ty = ScalarType::Null;
-                let mut acc_lit: Option<LitMeta> = None;
-                let mut any_never = false;
-                let mut arg_types = Vec::with_capacity(args.len());
-                for arg in args {
-                    let at = self.check_expr(arg, ctx)?;
-                    any_never = any_never || at.never;
-                    let merged =
-                        merge_compatible_types(acc_ty, acc_lit.as_ref(), &at, arg.span(), self)?;
-                    acc_ty = merged;
-                    acc_lit = if acc_ty == at.ty {
-                        at.lit_meta.clone()
-                    } else {
-                        None
-                    };
-                    arg_types.push((at, arg.span()));
-                }
-                self.coercion.check_coalesce(&arg_types, *span);
-                Ok(ExprType {
-                    ty: acc_ty,
-                    never: any_never,
-                    lit_meta: None,
-                })
-            }
+            } => self.check_cast_expr(inner, *target, *span, ctx),
+            Expr::Coalesce { args, span } => self.check_coalesce_expr(args, *span, ctx),
             Expr::NullIf {
                 first,
                 second,
                 span,
-            } => {
-                let t1 = self.check_expr(first, ctx)?;
-                let t2 = self.check_expr(second, ctx)?;
-                if t1.ty != ScalarType::Null
-                    && t2.ty != ScalarType::Null
-                    && common_type(t1.ty, t2.ty).is_none()
-                {
-                    return Err(self.err(
-                        "DQT109",
-                        "type_mismatch",
-                        format!(
-                            "NULLIF arguments '{}' and '{}' are incompatible",
-                            t1.ty.display_name(),
-                            t2.ty.display_name()
-                        ),
-                        *span,
-                    ));
-                }
-                self.coercion.check_nullif(&t1, &t2, *span);
-                let res_ty = if t1.ty != ScalarType::Null {
-                    t1.ty
-                } else {
-                    t2.ty
-                };
-                Ok(ExprType {
-                    ty: res_ty,
-                    never: false, // NULLIF can always yield NULL
-                    lit_meta: None,
-                })
-            }
+            } => self.check_nullif_expr(first, second, *span, ctx),
             Expr::Case {
                 whens,
                 else_branch,
                 span,
-            } => {
-                let mut acc_ty = ScalarType::Null;
-                let mut acc_lit: Option<LitMeta> = None;
-                let mut all_never = else_branch.is_some();
-                let mut branch_types = Vec::with_capacity(whens.len() + 1);
-
-                for (cond, then_e) in whens {
-                    let ct = self.check_expr(cond, ctx)?;
-                    if ct.ty != ScalarType::Bool && ct.ty != ScalarType::Null {
-                        return Err(self.err(
-                            "DQT109",
-                            "type_mismatch",
-                            format!(
-                                "CASE WHEN condition must be bool, got '{}'",
-                                ct.ty.display_name()
-                            ),
-                            cond.span(),
-                        ));
-                    }
-                    let tt = self.check_expr(then_e, ctx)?;
-                    all_never = all_never && tt.never;
-                    acc_ty =
-                        merge_compatible_types(acc_ty, acc_lit.as_ref(), &tt, then_e.span(), self)?;
-                    acc_lit = if acc_ty == tt.ty {
-                        tt.lit_meta.clone()
-                    } else {
-                        None
-                    };
-                    branch_types.push(tt);
-                }
-
-                if let Some(el) = else_branch {
-                    let et = self.check_expr(el, ctx)?;
-                    all_never = all_never && et.never;
-                    acc_ty =
-                        merge_compatible_types(acc_ty, acc_lit.as_ref(), &et, el.span(), self)?;
-                    branch_types.push(et);
-                }
-
-                self.coercion.check_case_branches(&branch_types, *span);
-
-                Ok(ExprType {
-                    ty: acc_ty,
-                    never: all_never,
-                    lit_meta: None,
-                })
-            }
+            } => self.check_case_expr(whens, else_branch.as_deref(), *span, ctx),
             Expr::FuncCall {
                 name,
                 star,
                 args,
                 over,
                 span,
-            } => self.check_func_call(name, *star, args, over.as_ref(), *span, ctx),
-        }
+            } => self.check_func_call(name, *star, args, over.as_deref(), *span, ctx),
+        };
+        self.depth -= 1;
+        res
     }
 
+    #[inline(never)]
+    fn check_col_ref(
+        &self,
+        qualifier: Option<&Ident>,
+        col: &Ident,
+        span: RawSpan,
+        ctx: &ExprCtx<'_>,
+    ) -> DiagResult<ExprType> {
+        if qualifier.is_none() {
+            if let Some(aliases) = ctx.output_aliases {
+                if let Some(&(ty, never)) = aliases.get(&col.name) {
+                    if self.resolve_col(ctx.bindings, None, col).is_err() {
+                        return Ok(ExprType {
+                            ty,
+                            never,
+                            lit_meta: None,
+                        });
+                    }
+                }
+            }
+        }
+        let (b_idx, c_idx) = self.resolve_col(ctx.bindings, qualifier, col)?;
+        if ctx.is_grouped && !ctx.in_agg && !ctx.grouped_cols.contains(&(b_idx, c_idx)) {
+            return Err(self.err(
+                "DQT112",
+                "invalid_aggregate",
+                format!(
+                    "column '{}.{}' must appear in GROUP BY clause or be used in an aggregate function",
+                    ctx.bindings[b_idx].visible, ctx.bindings[b_idx].cols[c_idx].name
+                ),
+                span,
+            ));
+        }
+        let c = &ctx.bindings[b_idx].cols[c_idx];
+        Ok(ExprType {
+            ty: c.ty,
+            never: c.fact_never,
+            lit_meta: None,
+        })
+    }
+
+    #[inline(never)]
+    fn check_unary_neg(
+        &mut self,
+        inner: &Expr,
+        span: RawSpan,
+        ctx: &ExprCtx<'_>,
+    ) -> DiagResult<ExprType> {
+        if let Expr::Literal { lit, .. } = inner {
+            match lit {
+                Literal::Int { .. } | Literal::Decimal { .. } | Literal::Scientific => {
+                    return Ok(literal_expr_type(lit, true));
+                }
+                _ => {}
+            }
+        }
+        let t = self.check_expr(inner, ctx)?;
+        if t.ty == ScalarType::Null {
+            return Ok(ExprType {
+                ty: ScalarType::Null,
+                never: false,
+                lit_meta: None,
+            });
+        }
+        if !t.ty.is_numeric() {
+            return Err(self.err(
+                "DQT110",
+                "invalid_operator",
+                format!(
+                    "unary '-' requires numeric operand, got '{}'",
+                    t.ty.display_name()
+                ),
+                span,
+            ));
+        }
+        Ok(ExprType {
+            ty: t.ty,
+            never: t.never,
+            lit_meta: None,
+        })
+    }
+
+    #[inline(never)]
+    fn check_unary_not(
+        &mut self,
+        inner: &Expr,
+        span: RawSpan,
+        ctx: &ExprCtx<'_>,
+    ) -> DiagResult<ExprType> {
+        let t = self.check_expr(inner, ctx)?;
+        if t.ty != ScalarType::Bool && t.ty != ScalarType::Null {
+            return Err(self.err(
+                "DQT110",
+                "invalid_operator",
+                format!(
+                    "unary NOT requires bool operand, got '{}'",
+                    t.ty.display_name()
+                ),
+                span,
+            ));
+        }
+        self.coercion.check_unary_not(inner, &t, span);
+        Ok(ExprType {
+            ty: ScalarType::Bool,
+            never: t.never,
+            lit_meta: None,
+        })
+    }
+
+    #[inline(never)]
+    fn check_add_chain(
+        &mut self,
+        first: &Expr,
+        rest: &[(crate::v2::ast::AddOp, Expr)],
+        span: RawSpan,
+        ctx: &ExprCtx<'_>,
+    ) -> DiagResult<ExprType> {
+        let mut acc = self.check_expr(first, ctx)?;
+        if acc.ty != ScalarType::Null && !acc.ty.is_numeric() {
+            return Err(self.err(
+                "DQT110",
+                "invalid_operator",
+                format!(
+                    "arithmetic operator requires numeric operands, got '{}'",
+                    acc.ty.display_name()
+                ),
+                first.span(),
+            ));
+        }
+        let mut any_nullable = !acc.never;
+        for (_, rhs_expr) in rest {
+            let rhs = self.check_expr(rhs_expr, ctx)?;
+            if rhs.ty != ScalarType::Null && !rhs.ty.is_numeric() {
+                return Err(self.err(
+                    "DQT110",
+                    "invalid_operator",
+                    format!(
+                        "arithmetic operator requires numeric operands, got '{}'",
+                        rhs.ty.display_name()
+                    ),
+                    rhs_expr.span(),
+                ));
+            }
+            any_nullable = any_nullable || !rhs.never;
+            self.coercion.check_arithmetic_step(false, &acc, &rhs, span);
+            let merged = resolve_numeric_pair(&acc, &rhs, span, self)?;
+            acc = ExprType {
+                ty: merged,
+                never: acc.never && rhs.never,
+                lit_meta: None,
+            };
+        }
+        self.coercion.check_nullable_arithmetic(any_nullable, span);
+        Ok(acc)
+    }
+
+    #[inline(never)]
+    fn check_mul_chain(
+        &mut self,
+        first: &Expr,
+        rest: &[(MulOp, Expr)],
+        span: RawSpan,
+        ctx: &ExprCtx<'_>,
+    ) -> DiagResult<ExprType> {
+        let mut acc = self.check_expr(first, ctx)?;
+        if acc.ty != ScalarType::Null && !acc.ty.is_numeric() {
+            return Err(self.err(
+                "DQT110",
+                "invalid_operator",
+                format!(
+                    "arithmetic operator requires numeric operands, got '{}'",
+                    acc.ty.display_name()
+                ),
+                first.span(),
+            ));
+        }
+        let mut any_nullable = !acc.never;
+        for (op, rhs_expr) in rest {
+            let rhs = self.check_expr(rhs_expr, ctx)?;
+            if rhs.ty != ScalarType::Null && !rhs.ty.is_numeric() {
+                return Err(self.err(
+                    "DQT110",
+                    "invalid_operator",
+                    format!(
+                        "arithmetic operator requires numeric operands, got '{}'",
+                        rhs.ty.display_name()
+                    ),
+                    rhs_expr.span(),
+                ));
+            }
+            any_nullable = any_nullable || !rhs.never;
+            let is_div = *op == MulOp::Div;
+            self.coercion
+                .check_arithmetic_step(is_div, &acc, &rhs, span);
+            let merged = resolve_numeric_pair(&acc, &rhs, span, self)?;
+            acc = ExprType {
+                ty: merged,
+                never: acc.never && rhs.never,
+                lit_meta: None,
+            };
+        }
+        self.coercion.check_nullable_arithmetic(any_nullable, span);
+        Ok(acc)
+    }
+
+    #[inline(never)]
+    fn check_concat_chain(
+        &mut self,
+        items: &[Expr],
+        span: RawSpan,
+        ctx: &ExprCtx<'_>,
+    ) -> DiagResult<ExprType> {
+        let mut all_never = true;
+        for item in items {
+            let t = self.check_expr(item, ctx)?;
+            if t.ty != ScalarType::Null && !t.ty.is_text() {
+                return Err(self.err(
+                    "DQT110",
+                    "invalid_operator",
+                    format!(
+                        "string concatenation '||' requires text operands, got '{}'",
+                        t.ty.display_name()
+                    ),
+                    item.span(),
+                ));
+            }
+            all_never = all_never && t.never;
+        }
+        self.coercion.check_concat(!all_never, span);
+        Ok(ExprType {
+            ty: ScalarType::Text { max_len: None },
+            never: all_never,
+            lit_meta: None,
+        })
+    }
+
+    #[inline(never)]
+    fn check_compare_expr(
+        &mut self,
+        op: CmpOp,
+        lhs: &Expr,
+        rhs: &Expr,
+        span: RawSpan,
+        ctx: &ExprCtx<'_>,
+    ) -> DiagResult<ExprType> {
+        let lt = self.check_expr(lhs, ctx)?;
+        let rt = self.check_expr(rhs, ctx)?;
+        if lt.ty != ScalarType::Null
+            && rt.ty != ScalarType::Null
+            && common_type(lt.ty, rt.ty).is_none()
+        {
+            return Err(self.err(
+                "DQT109",
+                "type_mismatch",
+                format!(
+                    "cannot compare '{}' and '{}'",
+                    lt.ty.display_name(),
+                    rt.ty.display_name()
+                ),
+                span,
+            ));
+        }
+        let lhs_is_col = matches!(unwrap_parens(lhs), Expr::ColRef { .. });
+        let rhs_is_col = matches!(unwrap_parens(rhs), Expr::ColRef { .. });
+        self.coercion.check_compare(&CompareSite {
+            op,
+            lhs: &lt,
+            rhs: &rt,
+            lhs_is_col,
+            rhs_is_col,
+            in_join_on: ctx.in_join_on,
+            span,
+        });
+        Ok(ExprType {
+            ty: ScalarType::Bool,
+            never: lt.never && rt.never,
+            lit_meta: None,
+        })
+    }
+
+    #[inline(never)]
+    fn check_logic_chain(&mut self, items: &[Expr], ctx: &ExprCtx<'_>) -> DiagResult<ExprType> {
+        let mut all_never = true;
+        for item in items {
+            let t = self.check_expr(item, ctx)?;
+            if t.ty != ScalarType::Bool && t.ty != ScalarType::Null {
+                return Err(self.err(
+                    "DQT109",
+                    "type_mismatch",
+                    format!(
+                        "boolean logical operator requires bool operand, got '{}'",
+                        t.ty.display_name()
+                    ),
+                    item.span(),
+                ));
+            }
+            all_never = all_never && t.never;
+        }
+        Ok(ExprType {
+            ty: ScalarType::Bool,
+            never: all_never,
+            lit_meta: None,
+        })
+    }
+
+    #[inline(never)]
+    fn check_cast_expr(
+        &mut self,
+        inner: &Expr,
+        target: ScalarType,
+        span: RawSpan,
+        ctx: &ExprCtx<'_>,
+    ) -> DiagResult<ExprType> {
+        let src = self.check_expr(inner, ctx)?;
+        if !is_valid_cast(src.ty, target) {
+            return Err(self.err(
+                "DQT116",
+                "invalid_cast",
+                format!(
+                    "invalid CAST from '{}' to '{}'",
+                    src.ty.display_name(),
+                    target.display_name()
+                ),
+                span,
+            ));
+        }
+        self.coercion.check_cast(&src, target, span);
+        Ok(ExprType {
+            ty: target,
+            never: src.never,
+            lit_meta: None,
+        })
+    }
+
+    #[inline(never)]
+    fn check_coalesce_expr(
+        &mut self,
+        args: &[Expr],
+        span: RawSpan,
+        ctx: &ExprCtx<'_>,
+    ) -> DiagResult<ExprType> {
+        if args.is_empty() {
+            return Err(self.err(
+                "DQT117",
+                "invalid_arity",
+                "COALESCE requires at least 1 argument".to_string(),
+                span,
+            ));
+        }
+        let mut acc_ty = ScalarType::Null;
+        let mut acc_lit: Option<LitMeta> = None;
+        let mut any_never = false;
+        let mut arg_types = Vec::with_capacity(args.len());
+        for arg in args {
+            let at = self.check_expr(arg, ctx)?;
+            any_never = any_never || at.never;
+            let merged = merge_compatible_types(acc_ty, acc_lit.as_ref(), &at, arg.span(), self)?;
+            acc_ty = merged;
+            acc_lit = if acc_ty == at.ty {
+                at.lit_meta.clone()
+            } else {
+                None
+            };
+            arg_types.push((at, arg.span()));
+        }
+        self.coercion.check_coalesce(&arg_types, span);
+        Ok(ExprType {
+            ty: acc_ty,
+            never: any_never,
+            lit_meta: None,
+        })
+    }
+
+    #[inline(never)]
+    fn check_nullif_expr(
+        &mut self,
+        first: &Expr,
+        second: &Expr,
+        span: RawSpan,
+        ctx: &ExprCtx<'_>,
+    ) -> DiagResult<ExprType> {
+        let t1 = self.check_expr(first, ctx)?;
+        let t2 = self.check_expr(second, ctx)?;
+        if t1.ty != ScalarType::Null
+            && t2.ty != ScalarType::Null
+            && common_type(t1.ty, t2.ty).is_none()
+        {
+            return Err(self.err(
+                "DQT109",
+                "type_mismatch",
+                format!(
+                    "NULLIF arguments '{}' and '{}' are incompatible",
+                    t1.ty.display_name(),
+                    t2.ty.display_name()
+                ),
+                span,
+            ));
+        }
+        self.coercion.check_nullif(&t1, &t2, span);
+        let res_ty = if t1.ty != ScalarType::Null {
+            t1.ty
+        } else {
+            t2.ty
+        };
+        Ok(ExprType {
+            ty: res_ty,
+            never: false,
+            lit_meta: None,
+        })
+    }
+
+    #[inline(never)]
+    fn check_case_expr(
+        &mut self,
+        whens: &[(Expr, Expr)],
+        else_branch: Option<&Expr>,
+        span: RawSpan,
+        ctx: &ExprCtx<'_>,
+    ) -> DiagResult<ExprType> {
+        let mut acc_ty = ScalarType::Null;
+        let mut acc_lit: Option<LitMeta> = None;
+        let mut all_never = else_branch.is_some();
+        let mut branch_types = Vec::with_capacity(whens.len() + 1);
+
+        for (cond, then_e) in whens {
+            let ct = self.check_expr(cond, ctx)?;
+            if ct.ty != ScalarType::Bool && ct.ty != ScalarType::Null {
+                return Err(self.err(
+                    "DQT109",
+                    "type_mismatch",
+                    format!(
+                        "CASE WHEN condition must be bool, got '{}'",
+                        ct.ty.display_name()
+                    ),
+                    cond.span(),
+                ));
+            }
+            let tt = self.check_expr(then_e, ctx)?;
+            all_never = all_never && tt.never;
+            acc_ty = merge_compatible_types(acc_ty, acc_lit.as_ref(), &tt, then_e.span(), self)?;
+            acc_lit = if acc_ty == tt.ty {
+                tt.lit_meta.clone()
+            } else {
+                None
+            };
+            branch_types.push(tt);
+        }
+
+        if let Some(el) = else_branch {
+            let et = self.check_expr(el, ctx)?;
+            all_never = all_never && et.never;
+            acc_ty = merge_compatible_types(acc_ty, acc_lit.as_ref(), &et, el.span(), self)?;
+            branch_types.push(et);
+        }
+
+        self.coercion.check_case_branches(&branch_types, span);
+
+        Ok(ExprType {
+            ty: acc_ty,
+            never: all_never,
+            lit_meta: None,
+        })
+    }
+
+    #[inline(never)]
     fn check_func_call(
         &mut self,
         name: &Ident,
@@ -1932,7 +2051,7 @@ impl<'a> QueryChecker<'a, '_> {
         args: &[Expr],
         over: Option<&crate::v2::ast::WindowSpec>,
         span: RawSpan,
-        ctx: ExprCtx<'_>,
+        ctx: &ExprCtx<'_>,
     ) -> DiagResult<ExprType> {
         let fname = name.name.as_str();
         let is_agg = is_aggregate_name(fname);
@@ -1973,12 +2092,12 @@ impl<'a> QueryChecker<'a, '_> {
                 output_aliases: None,
             };
             for pe in &win_spec.partition_by {
-                let _ = self.check_expr(pe, win_ctx)?;
+                let _ = self.check_expr(pe, &win_ctx)?;
             }
             for oi in &win_spec.order_by {
-                let _ = self.check_expr(&oi.expr, win_ctx)?;
+                let _ = self.check_expr(&oi.expr, &win_ctx)?;
             }
-            return self.check_window_fn(fname, star, args, span, win_ctx);
+            return self.check_window_fn(fname, star, args, span, &win_ctx);
         }
 
         // Non-window call
@@ -2011,7 +2130,7 @@ impl<'a> QueryChecker<'a, '_> {
             grouped_cols: ctx.grouped_cols,
             output_aliases: None,
         };
-        self.check_aggregate_fn(fname, star, args, span, agg_ctx, false)
+        self.check_aggregate_fn(fname, star, args, span, &agg_ctx, false)
     }
 
     fn check_aggregate_fn(
@@ -2020,7 +2139,7 @@ impl<'a> QueryChecker<'a, '_> {
         star: bool,
         args: &[Expr],
         span: RawSpan,
-        arg_ctx: ExprCtx<'_>,
+        arg_ctx: &ExprCtx<'_>,
         is_window: bool,
     ) -> DiagResult<ExprType> {
         match fname {
@@ -2183,7 +2302,7 @@ impl<'a> QueryChecker<'a, '_> {
         star: bool,
         args: &[Expr],
         span: RawSpan,
-        win_ctx: ExprCtx<'_>,
+        win_ctx: &ExprCtx<'_>,
     ) -> DiagResult<ExprType> {
         if is_aggregate_name(fname) {
             return self.check_aggregate_fn(fname, star, args, span, win_ctx, true);
@@ -2319,7 +2438,7 @@ fn literal_expr_type(lit: &Literal, negated: bool) -> ExprType {
             int_digits: *int_digits,
             scale: *scale,
         }),
-        Literal::Scientific { .. } => Some(LitMeta::Scientific),
+        Literal::Scientific => Some(LitMeta::Scientific),
         Literal::Text { char_len } => Some(LitMeta::Text {
             char_len: *char_len,
         }),
