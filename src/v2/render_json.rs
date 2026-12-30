@@ -90,13 +90,14 @@ pub fn render_check_json(res: &CheckResult) -> String {
     push_json_str(&mut out, &res.artifact);
     let _ = write!(
         out,
-        ",\"column_kind\":\"utf16CodeUnits\",\"ok\":{},\"analysis_complete\":{},\"gate\":{{\"strict_coercion\":{},\"blocking_count\":{},\"total_diagnostics\":{},\"truncated\":{}}},\"columns\":[",
-        res.ok,
-        res.analysis_complete,
-        res.strict_coercion,
-        res.blocking_count,
-        res.total_diagnostics,
-        res.truncated
+        ",\"column_kind\":\"utf16CodeUnits\",\"ok\":{},\"analysis_complete\":{},\"gate\":{{\"fail_on\":",
+        res.ok, res.analysis_complete
+    );
+    push_json_str(&mut out, res.fail_on.as_str());
+    let _ = write!(
+        out,
+        ",\"strict_coercion\":{},\"blocking_count\":{},\"total_diagnostics\":{},\"truncated\":{}}},\"columns\":[",
+        res.strict_coercion, res.blocking_count, res.total_diagnostics, res.truncated
     );
     for (idx, col) in res.columns.iter().enumerate() {
         if idx > 0 {

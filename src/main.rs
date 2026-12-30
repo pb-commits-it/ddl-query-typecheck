@@ -12,6 +12,7 @@ use ddl_query_typecheck::v2::migrate::{
 };
 use ddl_query_typecheck::v2::parse::{DEFAULT_MAX_DEPTH, HARD_MAX_DEPTH};
 use ddl_query_typecheck::v2::render_json::{render_check_json, render_migrate_json};
+use ddl_query_typecheck::v2::render_sarif::{render_check_sarif, render_migrate_sarif};
 use ddl_query_typecheck::v2::span::{encode_uri_path, validate_artifact_uri};
 use ddl_query_typecheck::v2::{
     check_sql, make_input_limit_result, read_bounded, BoundedRead, CheckConfig, DEFAULT_MAX_BYTES,
@@ -89,11 +90,37 @@ fn run_legacy() -> ExitCode {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutputFormat {
+    Json,
+    Sarif,
+}
+
+fn parse_fail_on(raw: Option<&str>) -> Option<FailOn> {
+    match raw {
+        Some("breaking") => Some(FailOn::Breaking),
+        Some("error") => Some(FailOn::Error),
+        Some("warning") => Some(FailOn::Warning),
+        Some("none") => Some(FailOn::None),
+        _ => None,
+    }
+}
+
+fn parse_format(raw: Option<&str>) -> Option<OutputFormat> {
+    match raw {
+        Some("json") => Some(OutputFormat::Json),
+        Some("sarif") => Some(OutputFormat::Sarif),
+        _ => None,
+    }
+}
+
 fn run_v2_check(args: &[OsString]) -> ExitCode {
     let mut file_path: Option<PathBuf> = None;
     let mut artifact_override: Option<String> = None;
     let mut max_depth = DEFAULT_MAX_DEPTH;
     let mut max_bytes = DEFAULT_MAX_BYTES;
+    let mut fail_on = FailOn::Error;
+    let mut format = OutputFormat::Json;
     let mut strict_coercion = false;
 
     let mut idx = 0usize;
@@ -127,9 +154,19 @@ fn run_v2_check(args: &[OsString]) -> ExitCode {
                 if idx >= args.len() {
                     return ExitCode::from(2);
                 }
-                match args[idx].to_str() {
-                    Some("json") => {}
-                    _ => return ExitCode::from(2),
+                match parse_format(args[idx].to_str()) {
+                    Some(f) => format = f,
+                    None => return ExitCode::from(2),
+                }
+            }
+            "--fail-on" => {
+                idx += 1;
+                if idx >= args.len() {
+                    return ExitCode::from(2);
+                }
+                match parse_fail_on(args[idx].to_str()) {
+                    Some(f) => fail_on = f,
+                    None => return ExitCode::from(2),
                 }
             }
             "--strict-coercion" => {
@@ -166,6 +203,10 @@ fn run_v2_check(args: &[OsString]) -> ExitCode {
         idx += 1;
     }
 
+    if strict_coercion && fail_on == FailOn::None {
+        return ExitCode::from(2);
+    }
+
     let artifact = match artifact_override {
         Some(uri) => uri,
         None => match &file_path {
@@ -193,16 +234,20 @@ fn run_v2_check(args: &[OsString]) -> ExitCode {
                 artifact,
                 max_depth,
                 max_bytes,
+                fail_on,
                 strict_coercion,
             },
         ),
         Ok(BoundedRead::LimitExceeded(prefix)) => {
-            make_input_limit_result(&artifact, &prefix, max_bytes, strict_coercion)
+            make_input_limit_result(&artifact, &prefix, max_bytes, fail_on, strict_coercion)
         }
         Err(_) => return ExitCode::from(2),
     };
 
-    let out = render_check_json(&res);
+    let out = match format {
+        OutputFormat::Json => render_check_json(&res),
+        OutputFormat::Sarif => render_check_sarif(&res),
+    };
     if write_once(out.as_bytes()).is_err() {
         return ExitCode::from(2);
     }
@@ -222,6 +267,7 @@ fn run_v2_migrate(args: &[OsString]) -> ExitCode {
     let mut max_depth = DEFAULT_MAX_DEPTH;
     let mut max_bytes = DEFAULT_MAX_BYTES;
     let mut fail_on = FailOn::Breaking;
+    let mut format = OutputFormat::Json;
     let mut strict_coercion = false;
     let mut dual_read = false;
 
@@ -277,9 +323,9 @@ fn run_v2_migrate(args: &[OsString]) -> ExitCode {
                 if idx >= args.len() {
                     return ExitCode::from(2);
                 }
-                match args[idx].to_str() {
-                    Some("json") => {}
-                    _ => return ExitCode::from(2),
+                match parse_format(args[idx].to_str()) {
+                    Some(f) => format = f,
+                    None => return ExitCode::from(2),
                 }
             }
             "--fail-on" => {
@@ -287,13 +333,10 @@ fn run_v2_migrate(args: &[OsString]) -> ExitCode {
                 if idx >= args.len() {
                     return ExitCode::from(2);
                 }
-                fail_on = match args[idx].to_str() {
-                    Some("breaking") => FailOn::Breaking,
-                    Some("error") => FailOn::Error,
-                    Some("warning") => FailOn::Warning,
-                    Some("none") => FailOn::None,
-                    _ => return ExitCode::from(2),
-                };
+                match parse_fail_on(args[idx].to_str()) {
+                    Some(f) => fail_on = f,
+                    None => return ExitCode::from(2),
+                }
             }
             "--strict-coercion" => {
                 strict_coercion = true;
@@ -395,7 +438,10 @@ fn run_v2_migrate(args: &[OsString]) -> ExitCode {
         }
     };
 
-    let out = render_migrate_json(&res);
+    let out = match format {
+        OutputFormat::Json => render_migrate_json(&res),
+        OutputFormat::Sarif => render_migrate_sarif(&res),
+    };
     if write_once(out.as_bytes()).is_err() {
         return ExitCode::from(2);
     }

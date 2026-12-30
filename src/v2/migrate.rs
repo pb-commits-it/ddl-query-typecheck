@@ -16,7 +16,10 @@ use crate::v2::parse::{
 use crate::v2::span::{
     encode_uri_path, sort_diagnostics, Diagnostic, LineIndex, RawSpan, RuleTier, Severity, Span,
 };
-use crate::v2::{read_bounded, BoundedRead, DEFAULT_MAX_BYTES, HARD_MAX_BYTES, MAX_DIAGNOSTICS};
+use crate::v2::{
+    read_bounded, truncate_blocking_first, BoundedRead, DEFAULT_MAX_BYTES, HARD_MAX_BYTES,
+    MAX_DIAGNOSTICS,
+};
 
 pub const MAX_MIGRATIONS: usize = 256;
 pub const MAX_QUERIES: usize = 256;
@@ -1995,10 +1998,7 @@ fn finish_migrate_result(
     let analysis_complete = !diagnostics.iter().any(Diagnostic::is_incomplete);
     let blocking_count = diagnostics.iter().filter(|d| is_blocking(d)).count();
     let total_diagnostics = diagnostics.len();
-    let truncated = diagnostics.len() > MAX_DIAGNOSTICS;
-    if truncated {
-        diagnostics.truncate(MAX_DIAGNOSTICS);
-    }
+    let truncated = truncate_blocking_first(&mut diagnostics, &cfg.artifact, MAX_DIAGNOSTICS);
     MigrateResult {
         schema_name,
         ok: blocking_count == 0 && analysis_complete,

@@ -633,6 +633,165 @@ def run_migrate_contract(bin_path):
     return cases
 
 
+def validate_sarif_structure(label, sarif, source_bytes=None):
+    if sarif.get("version") != "2.1.0":
+        raise V2ContractError(f"{label}: expected SARIF version 2.1.0, got {sarif.get('version')!r}")
+    if "$schema" not in sarif:
+        raise V2ContractError(f"{label}: missing $schema")
+    runs = sarif.get("runs")
+    if not isinstance(runs, list) or len(runs) != 1:
+        raise V2ContractError(f"{label}: expected 1 run, got {runs!r}")
+    run = runs[0]
+    if run.get("columnKind") != "utf16CodeUnits":
+        raise V2ContractError(f"{label}: expected columnKind=utf16CodeUnits, got {run.get('columnKind')!r}")
+    driver = run["tool"]["driver"]
+    rules = driver["rules"]
+    rule_ids = [r["id"] for r in rules]
+    if rule_ids != sorted(rule_ids) or len(rule_ids) != len(set(rule_ids)):
+        raise V2ContractError(f"{label}: driver.rules not strictly sorted unique: {rule_ids!r}")
+    for res in run["results"]:
+        rid = res["ruleId"]
+        ridx = res["ruleIndex"]
+        if not (0 <= ridx < len(rules)) or rules[ridx]["id"] != rid:
+            raise V2ContractError(f"{label}: ruleIndex bijection broken: {res!r}")
+        fp = res.get("partialFingerprints", {}).get("ddlQueryTypecheck/v1", "")
+        if len(fp) != 17 or not fp.startswith("h"):
+            raise V2ContractError(f"{label}: bad partialFingerprint {fp!r}")
+        reg = res["locations"][0]["physicalLocation"]["region"]
+        for req_k in ("startLine", "startColumn", "endLine", "endColumn", "byteOffset", "byteLength"):
+            if req_k not in reg:
+                raise V2ContractError(f"{label}: missing region key {req_k} in {reg!r}")
+        if reg["byteLength"] == 0:
+            if reg["endLine"] != reg["startLine"] or reg["endColumn"] != reg["startColumn"]:
+                raise V2ContractError(f"{label}: zero-length region must have end==start: {reg!r}")
+        if source_bytes is not None:
+            if reg["byteOffset"] + reg["byteLength"] > len(source_bytes):
+                raise V2ContractError(f"{label}: region out of bounds for len={len(source_bytes)}: {reg!r}")
+    return run
+
+
+def run_sarif_contract(bin_path):
+    cases = 0
+
+    # 1. Multibyte UTF-8 (2/3/4-byte emoji) check SARIF + exact byte slice + UTF-16 col + determinism
+    utf8_sql = (
+        "-- \u00e9\u2603\U0001f600\n"
+        "CREATE TABLE t (id INT NOT NULL);\n"
+        "SELECT '\U0001f600' AS tag, missing_col FROM t;\n"
+    ).encode("utf-8")
+    rc, out, err = run_bin(bin_path, ["check", "--format", "sarif"], utf8_sql)
+    sarif = ensure_ascii_json("sarif-utf8-check", out, err)
+    if rc != 1:
+        raise V2ContractError(f"sarif-utf8-check: expected rc=1, got {rc}")
+    run = validate_sarif_structure("sarif-utf8-check", sarif, utf8_sql)
+    reg = run["results"][0]["locations"][0]["physicalLocation"]["region"]
+    if reg["startLine"] != 3 or reg["startColumn"] != 21:
+        raise V2ContractError(f"sarif-utf8-check: unexpected region {reg!r}")
+    if utf8_sql[reg["byteOffset"] : reg["byteOffset"] + reg["byteLength"]] != b"missing_col":
+        raise V2ContractError(f"sarif-utf8-check: byte slice mismatch {reg!r}")
+    rc2, out2, err2 = run_bin(bin_path, ["check", "--format", "sarif"], utf8_sql)
+    if (rc2, out2, err2) != (rc, out, err):
+        raise V2ContractError("sarif-utf8-check: nondeterministic SARIF output")
+    cases += 1
+
+    # 2. Zero-length EOF insertion point after trailing '\n' + --fail-on none STILL exits 1 on incomplete DQT006
+    eof_sql = b"SELECT 1\n"
+    rc_e, out_e, err_e = run_bin(
+        bin_path, ["check", "--format", "sarif", "--fail-on", "none"], eof_sql
+    )
+    sarif_e = ensure_ascii_json("sarif-eof-incomplete", out_e, err_e)
+    if rc_e != 1:
+        raise V2ContractError(f"sarif-eof-incomplete: expected rc=1, got {rc_e}")
+    run_e = validate_sarif_structure("sarif-eof-incomplete", sarif_e, eof_sql)
+    inv_e = run_e["invocations"][0]
+    if inv_e["executionSuccessful"] is not False or inv_e["exitCode"] != 1:
+        raise V2ContractError(f"sarif-eof-incomplete: bad invocation {inv_e!r}")
+    if not inv_e["toolExecutionNotifications"]:
+        raise V2ContractError("sarif-eof-incomplete: expected toolExecutionNotifications")
+    reg_e = run_e["results"][0]["locations"][0]["physicalLocation"]["region"]
+    if (reg_e["startLine"], reg_e["startColumn"], reg_e["endLine"], reg_e["endColumn"], reg_e["byteOffset"], reg_e["byteLength"]) != (1, 9, 1, 9, 8, 0):
+        raise V2ContractError(f"sarif-eof-incomplete: bad clamped EOF region {reg_e!r}")
+    cases += 1
+
+    # 3. --fail-on none STILL exits 1 on DQT008, DQT119, DQT009, DQT200
+    for lbl, subcmd, payload, expected_rule in (
+        ("failon-none-dqt008", "check", b"BEGIN; SELECT 1 AS x;", "DQT008"),
+        ("failon-none-dqt119", "check", b"CREATE TABLE t (u UUID); SELECT u FROM t;", "DQT119"),
+        ("failon-none-dqt009", "migrate", b"CREATE TABLE t (id INT);", "DQT009"),
+        (
+            "failon-none-dqt200",
+            "migrate",
+            b"-- @schema s\nCREATE TABLE t (id INT);\n-- @query q1\nSELECT missing FROM t;\n",
+            "DQT200",
+        ),
+    ):
+        rc_i, out_i, err_i = run_bin(
+            bin_path, [subcmd, "--format", "sarif", "--fail-on", "none"], payload
+        )
+        s_i = ensure_ascii_json(lbl, out_i, err_i)
+        run_i = validate_sarif_structure(lbl, s_i, payload)
+        if rc_i != 1 or run_i["invocations"][0]["executionSuccessful"] is not False:
+            raise V2ContractError(f"{lbl}: incomplete error must always fail: rc={rc_i} inv={run_i['invocations'][0]!r}")
+        if run_i["results"][0]["ruleId"] != expected_rule:
+            raise V2ContractError(f"{lbl}: expected {expected_rule}, got {run_i['results'][0]['ruleId']!r}")
+        cases += 1
+
+    # 4. --strict-coercion + --fail-on none -> exit 2 on check
+    rc_x, out_x, err_x = run_bin(
+        bin_path, ["check", "--strict-coercion", "--fail-on", "none"], b"SELECT 1 AS x;"
+    )
+    if rc_x != 2 or out_x != b"" or err_x != b"":
+        raise V2ContractError(f"check-strict-none: expected rc=2, got {rc_x}")
+    cases += 1
+
+    # 5. RFC 3986 URI encoding in SARIF artifactLocation.uri + --artifact preserved without double-encoding
+    with tempfile.TemporaryDirectory() as tmpdir:
+        weird = Path(tmpdir) / "my file#1?a=100%.sql"
+        weird.write_bytes(b"CREATE TABLE t (a INT NOT NULL, b INT NOT NULL); SELECT a / b AS q FROM t;")
+        rc_u, out_u, err_u = run_bin(
+            bin_path, ["check", "--format", "sarif", "--strict-coercion", "--file", str(weird)], b""
+        )
+        s_u = ensure_ascii_json("sarif-uri-encode", out_u, err_u)
+        run_u = validate_sarif_structure("sarif-uri-encode", s_u)
+        uri = run_u["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+        if not uri.endswith("/my%20file%231%3Fa%3D100%25.sql"):
+            raise V2ContractError(f"sarif-uri-encode: bad URI {uri!r}")
+        if run_u["results"][0]["level"] != "error":
+            raise V2ContractError(f"sarif-uri-encode: escalated warning must emit level=error")
+        if run_u["tool"]["driver"]["rules"][0]["defaultConfiguration"]["level"] != "warning":
+            raise V2ContractError("sarif-uri-encode: driver rule defaultConfiguration must stay warning")
+        cases += 1
+
+    # 6. Migrate SARIF mode
+    mig_bundle = (
+        "-- @schema app\n"
+        "CREATE TABLE t (id INT NOT NULL, v NUMERIC(10, 2) NOT NULL);\n"
+        "-- @migration 001_lossy\n"
+        "ALTER TABLE t ALTER COLUMN v TYPE DOUBLE PRECISION;\n"
+        "-- @query q1\n"
+        "SELECT id, v FROM t;\n"
+    ).encode("ascii")
+    rc_ms, out_ms, err_ms = run_bin(bin_path, ["migrate", "--format", "sarif"], mig_bundle)
+    s_ms = ensure_ascii_json("sarif-migrate", out_ms, err_ms)
+    if rc_ms != 1:
+        raise V2ContractError(f"sarif-migrate: expected rc=1, got {rc_ms}")
+    validate_sarif_structure("sarif-migrate", s_ms, mig_bundle)
+    cases += 1
+
+    # 7. /dev/full exit 2 in SARIF mode
+    dev_full = Path("/dev/full")
+    if dev_full.exists():
+        with dev_full.open("wb") as sink:
+            rc_df, _, err_df = run_bin(
+                bin_path, ["check", "--format", "sarif"], b"SELECT 1 AS x;", stdout_file=sink
+            )
+        if rc_df != 2 or err_df != b"":
+            raise V2ContractError(f"sarif-dev-full: expected rc=2 err=b'', got rc={rc_df} err={err_df!r}")
+        cases += 1
+
+    return cases
+
+
 def main(argv):
     parser = argparse.ArgumentParser(
         description="Offline v0.2 black-box contract and witness oracle suite."
@@ -647,6 +806,11 @@ def main(argv):
         "--migrate",
         action="store_true",
         help="Run migration analyzer suite only",
+    )
+    parser.add_argument(
+        "--sarif",
+        action="store_true",
+        help="Run SARIF 2.1.0 suite only",
     )
     args = parser.parse_args(argv)
 
@@ -665,10 +829,15 @@ def main(argv):
             migrate_count = run_migrate_contract(bin_path)
             print(f"PASS ddl-query-typecheck v2 migrate cases={migrate_count}")
             return 0
+        if args.sarif:
+            sarif_count = run_sarif_contract(bin_path)
+            print(f"PASS ddl-query-typecheck v2 sarif cases={sarif_count}")
+            return 0
         oracle_count = run_pg14_witness_oracle(bin_path)
         check_count = run_check_contract(bin_path)
         coercion_count = run_coercion_contract(bin_path)
         migrate_count = run_migrate_contract(bin_path)
+        sarif_count = run_sarif_contract(bin_path)
     except V2ContractError as exc:
         print(f"FAIL {exc}", file=sys.stderr)
         return 1
@@ -676,7 +845,7 @@ def main(argv):
     print(
         f"PASS ddl-query-typecheck v2 contract oracle={oracle_count} "
         f"check_cases={check_count} coercion_cases={coercion_count} "
-        f"migrate_cases={migrate_count}"
+        f"migrate_cases={migrate_count} sarif_cases={sarif_count}"
     )
     return 0
 
