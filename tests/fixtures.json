@@ -1,0 +1,131 @@
+{
+  "format": "ddl-query-typecheck/proposed-v1",
+  "prefixes": {
+    "empty": "",
+    "pc": "CREATE TABLE parent (id INT NOT NULL, nick TEXT);\nCREATE TABLE child (id INT NOT NULL, pid INT, tag TEXT NOT NULL);\n"
+  },
+  "cases": [
+    {
+      "id": "inner", "prefix": "pc",
+      "sql": "SELECT p.id AS who, c.id AS kid, c.pid AS link, c.tag AS raw, COALESCE(c.tag,'none') AS shown, COALESCE(c.tag,p.nick) AS alt FROM parent AS p INNER JOIN child AS c ON p.id = c.pid;",
+      "expect": {"columns": [
+        {"name":"who","type":"int","null":"never","source":["ref","p","parent","id","required"]},
+        {"name":"kid","type":"int","null":"never","source":["ref","c","child","id","required"]},
+        {"name":"link","type":"int","null":"never","source":["ref","c","child","pid","optional"]},
+        {"name":"raw","type":"text","null":"never","source":["ref","c","child","tag","required"]},
+        {"name":"shown","type":"text","null":"never","source":["coalesce",["ref","c","child","tag","required"],["lit","text"]]},
+        {"name":"alt","type":"text","null":"never","source":["coalesce",["ref","c","child","tag","required"],["ref","p","parent","nick","optional"]]}
+      ]}
+    },
+    {
+      "id": "left", "prefix": "pc",
+      "sql": "SELECT p.id AS who, c.id AS kid, c.pid AS link, c.tag AS raw, COALESCE(c.tag,'none') AS shown, COALESCE(c.tag,p.nick) AS alt FROM parent AS p LEFT JOIN child AS c ON p.id = c.pid;",
+      "expect": {"columns": [
+        {"name":"who","type":"int","null":"never","source":["ref","p","parent","id","required"]},
+        {"name":"kid","type":"int","null":"maybe","source":["ref","c","child","id","required"]},
+        {"name":"link","type":"int","null":"maybe","source":["ref","c","child","pid","optional"]},
+        {"name":"raw","type":"text","null":"maybe","source":["ref","c","child","tag","required"]},
+        {"name":"shown","type":"text","null":"never","source":["coalesce",["ref","c","child","tag","required"],["lit","text"]]},
+        {"name":"alt","type":"text","null":"maybe","source":["coalesce",["ref","c","child","tag","required"],["ref","p","parent","nick","optional"]]}
+      ]}
+    },
+    {
+      "id": "fallback", "prefix": "pc",
+      "sql": "SELECT COALESCE(c.id,p.id) AS chosen, COALESCE(c.id,0) AS zeroed, nick FROM parent AS p LEFT JOIN child AS c ON c.pid = p.id;",
+      "expect": {"columns": [
+        {"name":"chosen","type":"int","null":"never","source":["coalesce",["ref","c","child","id","required"],["ref","p","parent","id","required"]]},
+        {"name":"zeroed","type":"int","null":"never","source":["coalesce",["ref","c","child","id","required"],["lit","int"]]},
+        {"name":"nick","type":"text","null":"maybe","source":["ref","p","parent","nick","optional"]}
+      ]}
+    },
+    {
+      "id": "self", "prefix": "pc",
+      "sql": "SELECT a.id AS l, b.id AS r, a.pid AS pk, b.pid AS fk FROM child AS a LEFT JOIN child AS b ON b.pid = a.pid;",
+      "expect": {"columns": [
+        {"name":"l","type":"int","null":"never","source":["ref","a","child","id","required"]},
+        {"name":"r","type":"int","null":"maybe","source":["ref","b","child","id","required"]},
+        {"name":"pk","type":"int","null":"maybe","source":["ref","a","child","pid","optional"]},
+        {"name":"fk","type":"int","null":"maybe","source":["ref","b","child","pid","optional"]}
+      ]}
+    },
+    {
+      "id": "inner-untested", "prefix": "pc",
+      "sql": "SELECT p.nick AS n, c.pid AS k FROM parent AS p INNER JOIN child AS c ON p.id = c.id;",
+      "expect": {"columns": [
+        {"name":"n","type":"text","null":"maybe","source":["ref","p","parent","nick","optional"]},
+        {"name":"k","type":"int","null":"maybe","source":["ref","c","child","pid","optional"]}
+      ]}
+    },
+    {
+      "id": "inner-self", "prefix": "pc",
+      "sql": "SELECT a.pid AS ap, b.pid AS bp FROM child AS a INNER JOIN child AS b ON a.id = b.pid;",
+      "expect": {"columns": [
+        {"name":"ap","type":"int","null":"maybe","source":["ref","a","child","pid","optional"]},
+        {"name":"bp","type":"int","null":"never","source":["ref","b","child","pid","optional"]}
+      ]}
+    },
+    {
+      "id": "fold", "prefix": "empty",
+      "sql": "create TABLE T (Id INT NOT NULL); ALTER TABLE t ADD COLUMN Flag TEXT; SELECT t.ID, flag AS Label FROM T;",
+      "expect": {"columns": [
+        {"name":"id","type":"int","null":"never","source":["ref","t","t","id","required"]},
+        {"name":"label","type":"text","null":"maybe","source":["ref","t","t","flag","optional"]}
+      ]}
+    },
+    {"id":"early-add","prefix":"empty","sql":"ALTER TABLE t ADD COLUMN flag TEXT; CREATE TABLE t (id INT); SELECT flag FROM t;","expect":{"error":"unknown_table","at":12}},
+    {"id":"repeat-col","prefix":"empty","sql":"CREATE TABLE t (id INT); ALTER TABLE t ADD COLUMN ID TEXT; SELECT id FROM t;","expect":{"error":"duplicate_column","at":50}},
+    {"id":"repeat-table","prefix":"pc","sql":"CREATE TABLE PARENT (id INT); SELECT bad FROM ghost;","expect":{"error":"duplicate_table","at":129}},
+    {"id":"missing-table","prefix":"pc","sql":"SELECT bogus FROM ghost;","expect":{"error":"unknown_table","at":134}},
+    {"id":"alias-collision","prefix":"pc","sql":"SELECT id FROM parent AS p LEFT JOIN child AS P ON p.id = p.pid;","expect":{"error":"duplicate_binding","at":162}},
+    {"id":"hidden","prefix":"pc","sql":"SELECT parent.id FROM parent AS p;","expect":{"error":"unknown_binding","at":123}},
+    {"id":"ambiguous","prefix":"pc","sql":"SELECT id FROM parent AS p LEFT JOIN child AS c ON p.id = c.pid;","expect":{"error":"ambiguous_column","at":123}},
+    {"id":"ambiguous-on","prefix":"pc","sql":"SELECT p.id FROM parent AS p INNER JOIN child AS c ON id = c.pid;","expect":{"error":"ambiguous_column","at":170}},
+    {"id":"on-before-select","prefix":"pc","sql":"SELECT bogus FROM parent AS p INNER JOIN child AS c ON p.bad = c.pid;","expect":{"error":"unknown_column","at":173}},
+    {"id":"same-side","prefix":"pc","sql":"SELECT x FROM parent AS p LEFT JOIN child AS c ON p.id = p.nick;","expect":{"error":"same_side","at":173}},
+    {"id":"key-type","prefix":"pc","sql":"SELECT p.id FROM parent AS p LEFT JOIN child AS c ON p.id = c.tag;","expect":{"error":"type_mismatch","at":176}},
+    {"id":"dead-arg","prefix":"pc","sql":"SELECT COALESCE(p.id,p.nick) AS x FROM parent AS p;","expect":{"error":"type_mismatch","at":137}},
+    {"id":"literal-type","prefix":"pc","sql":"SELECT COALESCE(p.nick,0) AS n FROM parent AS p;","expect":{"error":"type_mismatch","at":139}},
+    {"id":"alias-reuse","prefix":"pc","sql":"SELECT p.id AS x, x FROM parent AS p;","expect":{"error":"unknown_column","at":134}},
+    {"id":"two-ids","prefix":"pc","sql":"SELECT p.id, c.id FROM parent AS p INNER JOIN child AS c ON p.id = c.pid;","expect":{"error":"duplicate_output","at":131}},
+    {"id":"two-labels","prefix":"pc","sql":"SELECT p.id AS first, p.nick AS FIRST FROM parent AS p;","expect":{"error":"duplicate_output","at":148}},
+    {"id":"resolve-before-label","prefix":"pc","sql":"SELECT p.id AS x, c.bad AS x FROM parent AS p INNER JOIN child AS c ON p.id = c.pid;","expect":{"error":"unknown_column","at":136}},
+    {"id":"quoted","prefix":"pc","sql":"SELECT \"id\" FROM parent;","expect":{"error":"bad_byte","at":123}},
+    {"id":"star","prefix":"pc","sql":"SELECT * FROM parent;","expect":{"error":"bad_byte","at":123}},
+    {"id":"range","prefix":"pc","sql":"SELECT COALESCE(p.id,2147483648) AS x FROM parent AS p;","expect":{"error":"integer_range","at":137}},
+    {"id":"string","prefix":"pc","sql":"SELECT COALESCE(p.nick,'no!') AS n FROM parent AS p;","expect":{"error":"bad_string","at":139}},
+    {"id":"not-equal","prefix":"pc","sql":"SELECT p.id FROM parent AS p INNER JOIN child AS c ON p.id <> c.pid;","expect":{"error":"bad_byte","at":175}},
+    {"id":"and","prefix":"pc","sql":"SELECT a.id FROM parent AS a INNER JOIN child AS b ON a.id = b.pid AND a.id = b.id;","expect":{"error":"syntax","at":183}},
+    {"id":"right","prefix":"pc","sql":"SELECT p.id FROM parent AS p RIGHT JOIN child AS c ON p.id = c.pid;","expect":{"error":"syntax","at":145}},
+    {"id":"after-query","prefix":"pc","sql":"SELECT id FROM parent; ALTER TABLE parent ADD COLUMN stamp TEXT;","expect":{"error":"syntax","at":139}},
+    {"id":"eof","prefix":"pc","sql":"SELECT id FROM parent","expect":{"error":"syntax","at":137}},
+    {"id":"parse-first","prefix":"pc","sql":"SELECT x FROM missing WHERE y;","expect":{"error":"syntax","at":138}},
+    {"id":"lex-first","prefix":"pc","sql":"SELECT x FROM missing WHERE y + z;","expect":{"error":"bad_byte","at":146}}
+  ],
+  "worlds": [
+    {
+      "id":"mixed",
+      "parent":[[1,"A"],[2,null]], "child":[[7,1,"red"],[8,1,"blue"],[9,null,"skip"]],
+      "bags":{
+        "inner":[[1,7,1,"red","red","red"],[1,8,1,"blue","blue","blue"]],
+        "left":[[1,7,1,"red","red","red"],[1,8,1,"blue","blue","blue"],[2,null,null,null,"none",null]],
+        "fallback":[[7,7,"A"],[8,8,"A"],[2,0,null]],
+        "self":[[7,7,1,1],[7,8,1,1],[8,7,1,1],[8,8,1,1],[9,null,null,null]]
+      }
+    },
+    {
+      "id":"covered",
+      "parent":[[1,"A"],[2,null]], "child":[[7,1,"red"],[8,1,"blue"],[9,null,"skip"],[10,2,"green"]],
+      "bags":{"left":[[1,7,1,"red","red","red"],[1,8,1,"blue","blue","blue"],[2,10,2,"green","green","green"]]}
+    },
+    {
+      "id":"absent",
+      "parent":[[1,"A"],[2,null]], "child":[],
+      "bags":{"inner":[],"left":[[1,null,null,null,"none","A"],[2,null,null,null,"none",null]]}
+    },
+    {
+      "id":"keyed",
+      "parent":[[9,null]], "child":[[9,null,"skip"],[11,9,"x"]],
+      "bags":{"inner-untested":[[null,null]],"inner-self":[[null,9]]}
+    }
+  ]
+}
