@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 440" width="960" height="440" role="img" aria-label="ddl-query-typecheck v0.2 dual-mode architecture">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569"/>
+    </marker>
+    <marker id="arrow-teal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#0f766e"/>
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="960" height="440" fill="#f8fafc" rx="12"/>
+  <rect x="12" y="12" width="936" height="416" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5" rx="10"/>
+
+  <text x="36" y="48" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="20" font-weight="700" fill="#0f172a">ddl-query-typecheck v0.2.0 -- Dual-Mode Offline Pipeline</text>
+  <text x="36" y="68" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13" fill="#475569">Zero external crates | #![forbid(unsafe_code)] | MSRV 1.85 | Pure-ASCII JSON &amp; SARIF 2.1.0</text>
+
+  <!-- CLI Entry -->
+  <rect x="36" y="152" width="142" height="120" fill="#eff6ff" stroke="#2563eb" stroke-width="2" rx="8"/>
+  <text x="107" y="182" text-anchor="middle" font-family="ui-monospace, monospace" font-size="14" font-weight="700" fill="#1d4ed8">CLI Dispatch</text>
+  <text x="107" y="204" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11" fill="#334155">0 args -&gt; v0.1</text>
+  <text x="107" y="224" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11" fill="#0f766e">check [opts]</text>
+  <text x="107" y="244" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11" fill="#0f766e">migrate [opts]</text>
+  <text x="107" y="262" text-anchor="middle" font-family="ui-sans-serif, sans-serif" font-size="10" fill="#64748b">Bounded take(max+1)</text>
+
+  <!-- Frozen v0.1 Lane -->
+  <rect x="218" y="92" width="702" height="84" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="6 4" rx="8"/>
+  <text x="234" y="112" font-family="ui-sans-serif, sans-serif" font-size="12" font-weight="700" fill="#334155">Frozen v0.1 Path (Zero-Arg Stdin, Byte-Identical Contract)</text>
+
+  <rect x="242" y="122" width="175" height="42" fill="#ffffff" stroke="#64748b" stroke-width="1.5" rx="6"/>
+  <text x="329" y="140" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="600" fill="#1e293b">src/parse.rs</text>
+  <text x="329" y="155" text-anchor="middle" font-family="ui-sans-serif, sans-serif" font-size="10" fill="#475569">16 KiB ASCII DDL + SELECT</text>
+
+  <rect x="462" y="122" width="175" height="42" fill="#ffffff" stroke="#64748b" stroke-width="1.5" rx="6"/>
+  <text x="549" y="140" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="600" fill="#1e293b">src/check.rs</text>
+  <text x="549" y="155" text-anchor="middle" font-family="ui-sans-serif, sans-serif" font-size="10" fill="#475569">INT/TEXT Join &amp; COALESCE</text>
+
+  <rect x="682" y="122" width="214" height="42" fill="#ffffff" stroke="#64748b" stroke-width="1.5" rx="6"/>
+  <text x="789" y="140" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="600" fill="#1e293b">src/render.rs</text>
+  <text x="789" y="155" text-anchor="middle" font-family="ui-sans-serif, sans-serif" font-size="10" fill="#475569">{"columns":[...]} / {"error":...}</text>
+
+  <line x1="178" y1="174" x2="240" y2="143" stroke="#475569" stroke-width="1.8" marker-end="url(#arrow)"/>
+  <line x1="417" y1="143" x2="460" y2="143" stroke="#475569" stroke-width="1.8" marker-end="url(#arrow)"/>
+  <line x1="637" y1="143" x2="680" y2="143" stroke="#475569" stroke-width="1.8" marker-end="url(#arrow)"/>
+
+  <!-- v0.2 Pipeline Lane -->
+  <rect x="218" y="196" width="702" height="208" fill="#f0fdfa" stroke="#0f766e" stroke-width="1.8" rx="8"/>
+  <text x="234" y="218" font-family="ui-sans-serif, sans-serif" font-size="12" font-weight="700" fill="#0f766e">v0.2 PostgreSQL 14+ Engine (BTreeMap Deterministic | Bounded Depth &amp; Work Budgets)</text>
+
+  <!-- Stage 1 -->
+  <rect x="236" y="232" width="146" height="86" fill="#ffffff" stroke="#0d9488" stroke-width="1.5" rx="6"/>
+  <text x="309" y="252" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#0f172a">Lex + Spans</text>
+  <text x="309" y="270" text-anchor="middle" font-family="ui-sans-serif, sans-serif" font-size="10" fill="#334155">UTF-8 strings/comments</text>
+  <text x="309" y="285" text-anchor="middle" font-family="ui-sans-serif, sans-serif" font-size="10" fill="#334155">UTF-16 cols + byte span</text>
+  <text x="309" y="300" text-anchor="middle" font-family="ui-sans-serif, sans-serif" font-size="10" fill="#334155">-- @ directives &amp; RFC 3986</text>
+
+  <!-- Stage 2 -->
+  <rect x="404" y="232" width="150" height="86" fill="#ffffff" stroke="#0d9488" stroke-width="1.5" rx="6"/>
+  <text x="479" y="252" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#0f172a">LL(2) Parser</text>
+  <text x="479" y="270" text-anchor="middle" font-family="ui-sans-serif, sans-serif" font-size="10" fill="#334155">Iterative prec-climbing</text>
+  <text x="479" y="285" text-anchor="middle" font-family="ui-sans-serif, sans-serif" font-size="10" fill="#334155">Flat n-ary AST + height</text>
+  <text x="479" y="300" text-anchor="middle" font-family="ui-sans-serif, sans-serif" font-size="10" fill="#334155">Fail-closed DQT008/119</text>
+
+  <!-- Stage 3 -->
+  <rect x="576" y="232" width="156" height="86" fill="#ffffff" stroke="#0d9488" stroke-width="1.5" rx="6"/>
+  <text x="654" y="252" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#0f172a">Type + Coercion</text>
+  <text x="654" y="270" text-anchor="middle" font-family="ui-sans-serif, sans-serif" font-size="10" fill="#334155">PG14 modifiers &amp; CTEs</text>
+  <text x="654" y="285" text-anchor="middle" font-family="ui-sans-serif, sans-serif" font-size="10" fill="#334155">Windows + WHERE narrow</text>
+  <text x="654" y="300" text-anchor="middle" font-family="ui-sans-serif, sans-serif" font-size="10" fill="#334155">8-site DQT301..DQT311</text>
+
+  <!-- Stage 4 -->
+  <rect x="754" y="232" width="150" height="86" fill="#ffffff" stroke="#0d9488" stroke-width="1.5" rx="6"/>
+  <text x="829" y="252" text-anchor="middle" font-family="ui-monospace, monospace" font-size="12" font-weight="700" fill="#0f172a">CI Gate Output</text>
+  <text x="829" y="270" text-anchor="middle" font-family="ui-sans-serif, sans-serif" font-size="10" fill="#334155">Pure-ASCII JSON v2</text>
+  <text x="829" y="285" text-anchor="middle" font-family="ui-sans-serif, sans-serif" font-size="10" fill="#334155">OASIS SARIF 2.1.0</text>
+  <text x="829" y="300" text-anchor="middle" font-family="ui-sans-serif, sans-serif" font-size="10" fill="#334155">Blocking-first cap 1024</text>
+
+  <!-- Sub-strip: Migrate & Limits -->
+  <rect x="236" y="336" width="318" height="52" fill="#ecfdf5" stroke="#059669" stroke-width="1.4" rx="6"/>
+  <text x="395" y="356" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11" font-weight="700" fill="#065f46">limits.rs: Hard Anti-DoS Ceilings</text>
+  <text x="395" y="374" text-anchor="middle" font-family="ui-sans-serif, sans-serif" font-size="10" fill="#047857">max_depth &lt;= 128 | iterative Expr::Drop | work budget | DQT001..007</text>
+
+  <rect x="576" y="336" width="328" height="52" fill="#fef3c7" stroke="#d97706" stroke-width="1.4" rx="6"/>
+  <text x="740" y="356" text-anchor="middle" font-family="ui-monospace, monospace" font-size="11" font-weight="700" fill="#92400e">migrate.rs + rules.rs (DQT001..DQT311)</text>
+  <text x="740" y="374" text-anchor="middle" font-family="ui-sans-serif, sans-serif" font-size="10" fill="#b45309">S0 -&gt; Sk replay | Natural sort | --dual-read | --strict-coercion</text>
+
+  <line x1="178" y1="240" x2="234" y2="274" stroke="#0f766e" stroke-width="1.8" marker-end="url(#arrow-teal)"/>
+  <line x1="382" y1="275" x2="402" y2="275" stroke="#0f766e" stroke-width="1.8" marker-end="url(#arrow-teal)"/>
+  <line x1="554" y1="275" x2="574" y2="275" stroke="#0f766e" stroke-width="1.8" marker-end="url(#arrow-teal)"/>
+  <line x1="732" y1="275" x2="752" y2="275" stroke="#0f766e" stroke-width="1.8" marker-end="url(#arrow-teal)"/>
+</svg>

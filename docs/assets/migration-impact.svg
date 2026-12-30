@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 420" width="960" height="420" role="img" aria-label="Multi-step schema migration replay and query impact diff">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#334155"/>
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="960" height="420" fill="#f8fafc" rx="12"/>
+  <rect x="12" y="12" width="936" height="396" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5" rx="10"/>
+
+  <text x="36" y="48" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="20" font-weight="700" fill="#0f172a">Multi-Step Migration Replay &amp; First-Appearance Query Impact</text>
+  <text x="36" y="68" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13" fill="#475569">Ordered replay S0 -&gt; S1 -&gt; S2 -&gt; S3 with per-step DDL hazards and adjacent contract diffing</text>
+
+  <!-- Step S0 -->
+  <rect x="36" y="96" width="186" height="122" fill="#eff6ff" stroke="#2563eb" stroke-width="1.8" rx="8"/>
+  <text x="129" y="118" text-anchor="middle" font-family="ui-monospace, monospace" font-size="13" font-weight="700" fill="#1d4ed8">S0: Baseline</text>
+  <text x="129" y="138" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#1e293b">orders(id INT NN,</text>
+  <text x="129" y="153" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#1e293b">amt INT NN, note TEXT NN)</text>
+  <text x="129" y="176" text-anchor="middle" font-family="ui-sans-serif, sans-serif" font-size="10" fill="#334155">Validate S0 (DQT200)</text>
+  <text x="129" y="192" text-anchor="middle" font-family="ui-sans-serif, sans-serif" font-size="10" fill="#334155">Tag pre-existing warnings</text>
+  <text x="129" y="207" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#1d4ed8">origin: "baseline"</text>
+
+  <!-- Step S1 -->
+  <rect x="266" y="96" width="194" height="122" fill="#ecfdf5" stroke="#059669" stroke-width="1.8" rx="8"/>
+  <text x="363" y="118" text-anchor="middle" font-family="ui-monospace, monospace" font-size="13" font-weight="700" fill="#065f46">S1: 001_expand</text>
+  <text x="363" y="138" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#1e293b">ADD COLUMN bio TEXT</text>
+  <text x="363" y="153" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#1e293b">ADD COLUMN tag INT NN DEF 0</text>
+  <rect x="282" y="166" width="162" height="40" fill="#ffffff" stroke="#10b981" stroke-width="1.2" rx="5"/>
+  <text x="363" y="183" text-anchor="middle" font-family="ui-sans-serif, sans-serif" font-size="10" font-weight="700" fill="#047857">COMPATIBLE (Exit 0)</text>
+  <text x="363" y="198" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#b45309">SELECT * -&gt; DQT215 warn</text>
+
+  <!-- Step S2 -->
+  <rect x="504" y="96" width="194" height="122" fill="#fffbeb" stroke="#d97706" stroke-width="1.8" rx="8"/>
+  <text x="601" y="118" text-anchor="middle" font-family="ui-monospace, monospace" font-size="13" font-weight="700" fill="#92400e">S2: 002_widen_relax</text>
+  <text x="601" y="138" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#1e293b">ALTER amt TYPE BIGINT</text>
+  <text x="601" y="153" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#1e293b">ALTER note DROP NOT NULL</text>
+  <rect x="520" y="166" width="162" height="40" fill="#ffffff" stroke="#f59e0b" stroke-width="1.2" rx="5"/>
+  <text x="601" y="183" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#b45309">DQT207/208 + new DQT214</text>
+  <text x="601" y="198" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#b91c1c">Contract drift: DQT212/213</text>
+
+  <!-- Step S3 -->
+  <rect x="742" y="96" width="182" height="122" fill="#fef2f2" stroke="#dc2626" stroke-width="1.8" rx="8"/>
+  <text x="833" y="118" text-anchor="middle" font-family="ui-monospace, monospace" font-size="13" font-weight="700" fill="#991b1b">S3: 003_contract</text>
+  <text x="833" y="138" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#1e293b">DROP COLUMN note</text>
+  <text x="833" y="153" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#1e293b">TYPE NUMERIC -&gt; DOUBLE</text>
+  <rect x="756" y="166" width="154" height="40" fill="#ffffff" stroke="#ef4444" stroke-width="1.2" rx="5"/>
+  <text x="833" y="183" text-anchor="middle" font-family="ui-sans-serif, sans-serif" font-size="10" font-weight="700" fill="#b91c1c">BLOCKING (Exit 1)</text>
+  <text x="833" y="198" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#b91c1c">DQT203/205 + DQT211</text>
+
+  <!-- Arrows -->
+  <line x1="222" y1="157" x2="264" y2="157" stroke="#334155" stroke-width="2" marker-end="url(#arr)"/>
+  <line x1="460" y1="157" x2="502" y2="157" stroke="#334155" stroke-width="2" marker-end="url(#arr)"/>
+  <line x1="698" y1="157" x2="740" y2="157" stroke="#334155" stroke-width="2" marker-end="url(#arr)"/>
+
+  <!-- Policy Matrix -->
+  <rect x="36" y="246" width="888" height="142" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5" rx="8"/>
+  <text x="54" y="270" font-family="ui-sans-serif, sans-serif" font-size="13" font-weight="700" fill="#0f172a">CI Gate Classification Matrix</text>
+
+  <rect x="54" y="284" width="202" height="88" fill="#fef2f2" stroke="#fca5a5" stroke-width="1.2" rx="6"/>
+  <text x="66" y="304" font-family="ui-monospace, monospace" font-size="11" font-weight="700" fill="#991b1b">Incomplete Tier (Always 1)</text>
+  <text x="66" y="322" font-family="ui-monospace, monospace" font-size="10" fill="#7f1d1d">DQT001..006, DQT008/009</text>
+  <text x="66" y="338" font-family="ui-monospace, monospace" font-size="10" fill="#7f1d1d">DQT119, DQT200</text>
+  <text x="66" y="358" font-family="ui-sans-serif, sans-serif" font-size="10" fill="#991b1b">Blocks even --fail-on none</text>
+
+  <rect x="272" y="284" width="202" height="88" fill="#fff1f2" stroke="#fda4af" stroke-width="1.2" rx="6"/>
+  <text x="284" y="304" font-family="ui-monospace, monospace" font-size="11" font-weight="700" fill="#9f1239">Breaking Hazards (Error)</text>
+  <text x="284" y="322" font-family="ui-monospace, monospace" font-size="10" fill="#881337">DQT201..206 (DDL hazards)</text>
+  <text x="284" y="338" font-family="ui-monospace, monospace" font-size="10" fill="#881337">DQT211..213 (Query drift)</text>
+  <text x="284" y="358" font-family="ui-sans-serif, sans-serif" font-size="10" fill="#9f1239">Blocks default CI gate</text>
+
+  <rect x="490" y="284" width="202" height="88" fill="#fffbeb" stroke="#fcd34d" stroke-width="1.2" rx="6"/>
+  <text x="502" y="304" font-family="ui-monospace, monospace" font-size="11" font-weight="700" fill="#92400e">Escalatable Warnings</text>
+  <text x="502" y="322" font-family="ui-monospace, monospace" font-size="10" fill="#78350f">DQT214 -&gt; --strict-coercion</text>
+  <text x="502" y="338" font-family="ui-monospace, monospace" font-size="10" fill="#78350f">DQT215 -&gt; --dual-read</text>
+  <text x="502" y="358" font-family="ui-sans-serif, sans-serif" font-size="10" fill="#92400e">DQT207/208 -&gt; --fail-on warn</text>
+
+  <rect x="708" y="284" width="200" height="88" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1.2" rx="6"/>
+  <text x="720" y="304" font-family="ui-monospace, monospace" font-size="11" font-weight="700" fill="#065f46">Safe Expand Verdict</text>
+  <text x="720" y="322" font-family="ui-sans-serif, sans-serif" font-size="10" fill="#047857">Nullable or DEFAULT ADD</text>
+  <text x="720" y="338" font-family="ui-sans-serif, sans-serif" font-size="10" fill="#047857">Adjacent (S[i-1], S[i]) ok</text>
+  <text x="720" y="358" font-family="ui-monospace, monospace" font-size="10" fill="#065f46">Exit 0 | SARIF 2.1.0</text>
+</svg>

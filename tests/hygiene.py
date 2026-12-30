@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import xml.etree.ElementTree as ET
 
 try:
     import tomllib
@@ -21,10 +22,28 @@ PINNED_FIXTURES_SHA256 = (
 SHORT_CODE_RE = re.compile(
     r"(?<![A-Za-z0-9])(?:R[0-9]+|F[0-9]+|N[0-9]+|f[1-9][0-9]*|n[1-9][0-9]*)(?![A-Za-z0-9])"
 )
-INTERNAL_PREFIX = bytes(b - 1 for b in b"epdt0gbdupsz0").decode("ascii")
-INTERNAL_DIR = INTERNAL_PREFIX.rstrip("/")
+ALLOWED_PUBLIC_TOP_LEVEL = frozenset(
+    {
+        "Cargo.toml",
+        "Cargo.lock",
+        "LICENSE",
+        "README.md",
+        ".gitignore",
+        "src",
+        "tests",
+        "scripts",
+        "docs",
+    }
+)
+ALLOWED_DOCS_CHILDREN = frozenset({"assets"})
 SKIP_WALK_DIRS = frozenset({".git", "target", "__pycache__"})
 MIT_PHRASE = "Permission is hereby granted, free of charge"
+
+
+def require(cond, msg):
+    """Explicit runtime guard unaffected by Python -O optimization."""
+    if not cond:
+        raise RuntimeError(msg)
 
 
 def check_ascii_bytes(data):
@@ -41,8 +60,17 @@ def check_forbidden_paths(paths, strict_public):
     for rel in paths:
         if rel == ".github" or rel.startswith(".github/"):
             bad.append(rel)
-        elif strict_public and (rel == INTERNAL_DIR or rel.startswith(INTERNAL_PREFIX)):
-            bad.append(rel)
+            continue
+        if strict_public:
+            parts = rel.split("/")
+            top = parts[0]
+            if top not in ALLOWED_PUBLIC_TOP_LEVEL:
+                bad.append(rel)
+                continue
+            if top == "docs":
+                if len(parts) < 2 or parts[1] not in ALLOWED_DOCS_CHILDREN:
+                    bad.append(rel)
+                    continue
     return bad
 
 
@@ -53,6 +81,38 @@ def find_short_code_lines(text):
         for lineno, line in enumerate(text.splitlines(), 1)
         if SHORT_CODE_RE.search(line)
     ]
+
+
+def find_ast_assert_lines(py_source, filename="<memory>"):
+    """Parse Python source via AST and return sorted line numbers of any ast.Assert nodes."""
+    tree = ast.parse(py_source, filename=filename)
+    return sorted(
+        node.lineno for node in ast.walk(tree) if isinstance(node, ast.Assert)
+    )
+
+
+def extract_rust_string_literals(rust_source):
+    """Extract double-quoted string literal contents from Rust source for text hygiene checks."""
+    out = []
+    idx = 0
+    length = len(rust_source)
+    while idx < length:
+        if rust_source[idx] == '"':
+            idx += 1
+            buf = []
+            while idx < length and rust_source[idx] != '"':
+                if rust_source[idx] == "\\" and idx + 1 < length:
+                    buf.append(rust_source[idx + 1])
+                    idx += 2
+                else:
+                    buf.append(rust_source[idx])
+                    idx += 1
+            if idx < length:
+                idx += 1
+            out.append("".join(buf))
+        else:
+            idx += 1
+    return out
 
 
 def extract_expected_fixtures_sha256(contract_text):
@@ -83,6 +143,26 @@ def validate_cargo_license(toml_text):
         if not isinstance(pkg, dict) or pkg.get("license") != "MIT":
             return False
     return True
+
+
+def validate_cargo_lock_zero_external(lock_text):
+    """Return None when Cargo.lock contains only the single root package and 0 external deps."""
+    if tomllib is None:
+        return "tomllib unavailable in Python runtime"
+    try:
+        parsed = tomllib.loads(lock_text)
+    except tomllib.TOMLDecodeError as exc:
+        return f"invalid Cargo.lock TOML: {exc}"
+    pkgs = parsed.get("package", [])
+    if not isinstance(pkgs, list) or len(pkgs) != 1:
+        return f"expected 1 root package in Cargo.lock, got {len(pkgs) if isinstance(pkgs, list) else pkgs!r}"
+    root = pkgs[0]
+    if root.get("name") != "ddl-query-typecheck":
+        return f"unexpected root package in Cargo.lock: {root.get('name')!r}"
+    for forbidden in ("source", "checksum", "dependencies"):
+        if forbidden in root:
+            return f"forbidden key {forbidden!r} in Cargo.lock root package"
+    return None
 
 
 def is_git_repo(repo):
@@ -126,14 +206,19 @@ def list_repo_files(repo, git_mode):
         dirs[:] = sorted(d for d in dirs if d not in SKIP_WALK_DIRS)
         root_path = Path(root)
         for name in sorted(files):
+            if name == ".git":
+                continue
             rel = (root_path / name).relative_to(repo).as_posix()
             found.append(rel)
     return sorted(found)
 
 
 def run_self_tests():
-    """Verify internal helpers on synthetic positive and negative cases."""
-    assert SHORT_CODE_RE.search(SHORT_CODE_RE.pattern) is None
+    """Verify internal helpers on synthetic positive and negative cases (zero assert)."""
+    require(
+        SHORT_CODE_RE.search(SHORT_CODE_RE.pattern) is None,
+        "SHORT_CODE_RE pattern matched itself",
+    )
 
     pos_samples = [
         chr(82) + "1",
@@ -148,7 +233,7 @@ def run_self_tests():
         f"({chr(82)}2)",
     ]
     for sample in pos_samples:
-        assert SHORT_CODE_RE.search(sample) is not None, f"missed sample: {sample!r}"
+        require(SHORT_CODE_RE.search(sample) is not None, f"missed sample: {sample!r}")
 
     neg_samples = [
         "r2",
@@ -160,11 +245,13 @@ def run_self_tests():
         "precedence",
         "a1",
         "c33",
+        "DQT001",
+        "h1234567890abcdef",
     ]
     for sample in neg_samples:
-        assert SHORT_CODE_RE.search(sample) is None, f"false positive: {sample!r}"
+        require(SHORT_CODE_RE.search(sample) is None, f"false positive: {sample!r}")
 
-    assert check_ascii_bytes(b"hello\tworld\n~ !@#\n") is None
+    require(check_ascii_bytes(b"hello\tworld\n~ !@#\n") is None, "rejected valid ASCII")
     for bad in (
         b"crlf\r\n",
         b"nul\x00byte",
@@ -173,26 +260,69 @@ def run_self_tests():
         "caf\u00e9".encode("utf-8"),
         "\u202e".encode("utf-8"),
     ):
-        assert check_ascii_bytes(bad) is not None, f"missed non-ASCII: {bad!r}"
+        require(check_ascii_bytes(bad) is not None, f"missed non-ASCII: {bad!r}")
 
     wf_path = ".github/workflows/ci.yml"
-    internal_file = INTERNAL_PREFIX + "note.md"
-    assert check_forbidden_paths([wf_path], False) == [wf_path]
-    assert check_forbidden_paths([internal_file], False) == []
-    assert check_forbidden_paths([internal_file], True) == [internal_file]
-    assert check_forbidden_paths(["README.md", "src/main.rs"], True) == []
+    extra_docs = "docs/notes/draft.md"
+    extra_top = "scratch.tmp"
+    require(check_forbidden_paths([wf_path], False) == [wf_path], "missed .github")
+    require(check_forbidden_paths([extra_docs], False) == [], "non-strict flagged docs")
+    require(
+        check_forbidden_paths([extra_docs], True) == [extra_docs],
+        "strict missed non-asset docs path",
+    )
+    require(
+        check_forbidden_paths([extra_top], True) == [extra_top],
+        "strict missed disallowed top-level path",
+    )
+    require(
+        check_forbidden_paths(
+            ["README.md", "src/main.rs", "docs/assets/architecture.svg", "scripts/verify.sh"],
+            True,
+        )
+        == [],
+        "strict rejected valid public paths",
+    )
+
+    # AST zero-assert self-tests (positive and negative)
+    require(find_ast_assert_lines("x = 1\nif x != 1:\n    raise RuntimeError('x')\n") == [], "false positive AST assert")
+    require(find_ast_assert_lines("x = 1\nassert x == 1\n") == [2], "missed AST assert")
 
     sample_contract = 'EXPECTED_FIXTURES_SHA256 = (\n    "abcd"\n)\n'
-    assert extract_expected_fixtures_sha256(sample_contract) == "abcd"
-    assert extract_expected_fixtures_sha256("OTHER = 1\n") is None
+    require(extract_expected_fixtures_sha256(sample_contract) == "abcd", "failed SHA parse")
+    require(extract_expected_fixtures_sha256("OTHER = 1\n") is None, "unexpected SHA parse")
 
-    assert validate_cargo_license('[package]\nname = "x"\nlicense = "MIT"\n')
-    assert not validate_cargo_license('[package]\nname = "x"\n')
-    assert not validate_cargo_license('[package]\nname = "x"\nlicense = "ISC"\n')
+    require(
+        validate_cargo_license('[package]\nname = "x"\nlicense = "MIT"\n'),
+        "rejected valid MIT Cargo.toml",
+    )
+    require(
+        not validate_cargo_license('[package]\nname = "x"\n'),
+        "accepted missing license",
+    )
+    require(
+        not validate_cargo_license('[package]\nname = "x"\nlicense = "ISC"\n'),
+        "accepted non-MIT license",
+    )
+
+    require(
+        validate_cargo_lock_zero_external(
+            'version = 4\n\n[[package]]\nname = "ddl-query-typecheck"\nversion = "0.2.0"\n'
+        )
+        is None,
+        "rejected clean Cargo.lock",
+    )
+    require(
+        validate_cargo_lock_zero_external(
+            'version = 4\n\n[[package]]\nname = "ddl-query-typecheck"\nversion = "0.2.0"\n\n[[package]]\nname = "serde"\nversion = "1.0.0"\n'
+        )
+        is not None,
+        "accepted external Cargo.lock dependency",
+    )
 
 
 def check_repo(repo, bin_path, strict_public):
-    """Run all 7 repository hygiene assertions; return list of failure messages."""
+    """Run all 8 repository hygiene checks; return list of failure messages."""
     failures = []
     git_mode = is_git_repo(repo)
 
@@ -217,34 +347,58 @@ def check_repo(repo, bin_path, strict_public):
                 f"[1] non-ASCII or disallowed byte 0x{byte_val:02x} in {rel} at offset {offset}"
             )
 
-    # 2. Zero .github/ workflows (and zero internal prefix under --strict-public).
+    # 2. Zero .github/ workflows (and positive public tree allowlist under --strict-public).
     for bad_path in check_forbidden_paths(rel_paths, strict_public):
         failures.append(f"[2] disallowed repository path: {bad_path}")
 
-    # 3. Zero opaque short code IDs in harness and documentation.
-    scan_targets = ["tests/contract.py"]
-    for optional_target in ("README.md", "tests/hygiene.py"):
-        if (repo / optional_target).is_file():
-            scan_targets.append(optional_target)
+    # 3. Zero opaque short code IDs in docs, tests, scripts, SVGs, and rule catalog text.
+    scan_targets = []
+    for rel in rel_paths:
+        if (
+            rel == "README.md"
+            or (rel.startswith("tests/") and rel.endswith(".py"))
+            or rel.startswith("scripts/")
+            or (rel.startswith("docs/assets/") and rel.endswith(".svg"))
+        ):
+            scan_targets.append(rel)
+    if "tests/contract.py" not in scan_targets:
+        failures.append("[3] missing required scan target: tests/contract.py")
     for rel in scan_targets:
         target = repo / rel
-        if not target.is_file():
-            failures.append(f"[3] missing required scan target: {rel}")
-            continue
         text = target.read_bytes().decode("ascii", errors="replace")
         hit_lines = find_short_code_lines(text)
         if hit_lines:
-            failures.append(
-                f"[3] {rel}: {len(hit_lines)} matching lines {hit_lines}"
-            )
+            failures.append(f"[3] {rel}: {len(hit_lines)} matching lines {hit_lines}")
 
-    # 4. Contract CLI --help and (when --bin is given) full stdout cleanliness.
+    rules_rs = repo / "src" / "v2" / "rules.rs"
+    if rules_rs.is_file():
+        rules_text = rules_rs.read_bytes().decode("ascii", errors="replace")
+        for lit in extract_rust_string_literals(rules_text):
+            hits = SHORT_CODE_RE.findall(lit)
+            if hits:
+                failures.append(
+                    f"[3] src/v2/rules.rs string literal matched short codes: {hits}"
+                )
+
+    # Validate SVG XML well-formedness for docs/assets/*.svg
+    for rel in rel_paths:
+        if rel.startswith("docs/assets/") and rel.endswith(".svg"):
+            svg_path = repo / rel
+            try:
+                root = ET.fromstring(svg_path.read_bytes().decode("ascii"))
+            except (UnicodeDecodeError, ET.ParseError) as exc:
+                failures.append(f"[3] malformed SVG XML in {rel}: {exc}")
+                continue
+            if not root.tag.endswith("svg"):
+                failures.append(f"[3] unexpected root element {root.tag!r} in {rel}")
+
+    # 4. Contract CLI --help and (when --bin is given) full stdout + v2 JSON/SARIF cleanliness.
     contract_py = repo / "tests" / "contract.py"
     if not contract_py.is_file():
         failures.append("[4] missing tests/contract.py")
     else:
         help_proc = subprocess.run(
-            [sys.executable, "-B", str(contract_py), "--help"],
+            [sys.executable, "-I", "-B", str(contract_py), "--help"],
             capture_output=True,
             timeout=60,
             check=False,
@@ -264,7 +418,7 @@ def check_repo(repo, bin_path, strict_public):
                 failures.append(f"[4] binary not found: {bin_path}")
             else:
                 run_proc = subprocess.run(
-                    [sys.executable, "-B", str(contract_py), "--bin", str(bin_path)],
+                    [sys.executable, "-I", "-B", str(contract_py), "--bin", str(bin_path)],
                     capture_output=True,
                     timeout=60,
                     check=False,
@@ -293,7 +447,65 @@ def check_repo(repo, bin_path, strict_public):
                         "[4] contract.py --bin stdout missing 'PASS ddl-query-typecheck contract'"
                     )
 
-    # 5. Pinned fixture SHA-256 invariance.
+                v2_contract_py = repo / "tests" / "v2_contract.py"
+                if v2_contract_py.is_file():
+                    v2_proc = subprocess.run(
+                        [sys.executable, "-I", "-B", str(v2_contract_py), "--bin", str(bin_path)],
+                        capture_output=True,
+                        timeout=60,
+                        check=False,
+                    )
+                    v2_out = v2_proc.stdout.decode("ascii", errors="replace")
+                    v2_err = v2_proc.stderr.decode("ascii", errors="replace")
+                    if v2_proc.returncode != 0 or v2_err != "":
+                        failures.append(
+                            f"[4] v2_contract.py failed rc={v2_proc.returncode} err={v2_err!r}"
+                        )
+                    v2_hits = SHORT_CODE_RE.findall(v2_out)
+                    if v2_hits:
+                        failures.append(
+                            f"[4] v2_contract.py stdout matched short codes: {v2_hits}"
+                        )
+
+                # Direct runtime JSON & SARIF output short-code check
+                sample_mig = (
+                    b"-- @schema app\n"
+                    b"CREATE TABLE t (id INT NOT NULL, amt NUMERIC(8,2) NOT NULL);\n"
+                    b"-- @migration step_a\n"
+                    b"ALTER TABLE t ALTER COLUMN amt TYPE DOUBLE PRECISION;\n"
+                    b"-- @query q_read\n"
+                    b"SELECT id, amt FROM t;\n"
+                )
+                for lbl, cli_args in (
+                    ("check-json", ["check", "--strict-coercion"]),
+                    ("check-sarif", ["check", "--strict-coercion", "--format", "sarif"]),
+                    ("migrate-json", ["migrate"]),
+                    ("migrate-sarif", ["migrate", "--format", "sarif"]),
+                ):
+                    payload = (
+                        sample_mig
+                        if lbl.startswith("migrate")
+                        else b"CREATE TABLE t (a INT NOT NULL, b DOUBLE PRECISION NOT NULL); SELECT a + b AS s FROM t;"
+                    )
+                    p = subprocess.run(
+                        [str(bin_path), *cli_args],
+                        input=payload,
+                        capture_output=True,
+                        timeout=30,
+                        check=False,
+                    )
+                    p_out = p.stdout.decode("ascii", errors="replace")
+                    if p.returncode not in (0, 1) or p.stderr != b"":
+                        failures.append(
+                            f"[4] runtime {lbl} failed rc={p.returncode} err={p.stderr!r}"
+                        )
+                    p_hits = SHORT_CODE_RE.findall(p_out)
+                    if p_hits:
+                        failures.append(
+                            f"[4] runtime {lbl} output matched short codes: {p_hits}"
+                        )
+
+    # 5. Pinned fixture SHA-256 invariance & Cargo.lock zero external crates.
     fixtures_path = repo / "tests" / "fixtures.json"
     if not fixtures_path.is_file():
         failures.append("[5] missing tests/fixtures.json")
@@ -310,6 +522,16 @@ def check_repo(repo, bin_path, strict_public):
                 failures.append(
                     f"[5] EXPECTED_FIXTURES_SHA256 mismatch in tests/contract.py: got {parsed_sha!r}"
                 )
+
+    cargo_lock = repo / "Cargo.lock"
+    if not cargo_lock.is_file():
+        failures.append("[5] missing Cargo.lock")
+    else:
+        lock_err = validate_cargo_lock_zero_external(
+            cargo_lock.read_bytes().decode("ascii", errors="replace")
+        )
+        if lock_err is not None:
+            failures.append(f"[5] {lock_err}")
 
     # 6. LICENSE, Cargo.toml license metadata, and README.md presence.
     license_path = repo / "LICENSE"
@@ -341,7 +563,9 @@ def check_repo(repo, bin_path, strict_public):
     if not gitignore_path.is_file():
         failures.append("[7] missing .gitignore")
     else:
-        gi_lines = gitignore_path.read_bytes().decode("ascii", errors="replace").splitlines()
+        gi_lines = (
+            gitignore_path.read_bytes().decode("ascii", errors="replace").splitlines()
+        )
         if "/target/" not in gi_lines:
             failures.append("[7] .gitignore missing '/target/' entry")
     if git_mode:
@@ -354,6 +578,23 @@ def check_repo(repo, bin_path, strict_public):
         if ign_proc.returncode != 0:
             failures.append(
                 f"[7] git check-ignore -q target/ exited {ign_proc.returncode}"
+            )
+
+    # 8. AST zero-assert check over every discovered *.py file (works in both git & archive modes).
+    py_paths = [p for p in rel_paths if p.endswith(".py")]
+    if not py_paths:
+        failures.append("[8] no Python files discovered for AST assert scan")
+    for rel in py_paths:
+        full = repo / rel
+        py_text = full.read_bytes().decode("ascii", errors="replace")
+        try:
+            assert_lines = find_ast_assert_lines(py_text, filename=rel)
+        except SyntaxError as exc:
+            failures.append(f"[8] Python syntax error in {rel}: {exc}")
+            continue
+        if assert_lines:
+            failures.append(
+                f"[8] ast.Assert found in {rel} at lines {assert_lines} (forbidden: stripped under -O)"
             )
 
     return failures
@@ -377,7 +618,7 @@ def main(argv):
     parser.add_argument(
         "--strict-public",
         action="store_true",
-        help="Enforce strict public tree path checks",
+        help="Enforce strict public tree path allowlist checks",
     )
     parser.add_argument(
         "--self-test",

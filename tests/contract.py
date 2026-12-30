@@ -421,12 +421,14 @@ def run_boundary_checks(bin_path, data, timeout_s):
 
     # 1. Input size boundaries (16384 ok, 16385 -> input_limit at 16384 even with '!' at byte 0).
     pad_16384 = fold_sql.encode("ascii").ljust(16384, b" ")
-    assert len(pad_16384) == 16384
+    if len(pad_16384) != 16384:
+        raise ContractError(f"internal boundary setup error: len={len(pad_16384)}")
     assert_case_result("boundary=pad-16384", bin_path, pad_16384, 0, fold_expect, timeout_s)
     checks += 1
 
     pad_16385 = pad_16384 + b" "
-    assert len(pad_16385) == 16385
+    if len(pad_16385) != 16385:
+        raise ContractError(f"internal boundary setup error: len={len(pad_16385)}")
     assert_case_result(
         "boundary=pad-16385",
         bin_path,
@@ -438,7 +440,8 @@ def run_boundary_checks(bin_path, data, timeout_s):
     checks += 1
 
     pad_16385_bang = b"!" + pad_16385[1:]
-    assert len(pad_16385_bang) == 16385
+    if len(pad_16385_bang) != 16385:
+        raise ContractError(f"internal boundary setup error: len={len(pad_16385_bang)}")
     assert_case_result(
         "boundary=pad-16385-bang0",
         bin_path,
