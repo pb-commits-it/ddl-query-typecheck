@@ -375,7 +375,7 @@ fn run_v2_migrate(args: &[OsString]) -> ExitCode {
         idx += 1;
     }
 
-    if strict_coercion && fail_on == FailOn::None {
+    if (strict_coercion || dual_read) && fail_on == FailOn::None {
         return ExitCode::from(2);
     }
 

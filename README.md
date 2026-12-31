@@ -119,9 +119,10 @@ SQL
 
 ### Migration Policy Highlights
 
-- `ADD COLUMN ... NOT NULL` with no `DEFAULT` or `DEFAULT NULL` on an existing table -> blocking `DQT201`.
+- `ADD COLUMN ... NOT NULL` with no `DEFAULT` or `DEFAULT NULL` on an existing table -> blocking `DQT201` (including after a table rename in the same step).
 - Lossy, narrowing, modifier-shrinking, or timezone-shifting `ALTER COLUMN ... TYPE` (`NUMERIC -> DOUBLE/REAL`, `BIGINT -> DOUBLE/REAL`, `INT -> REAL`, `DOUBLE -> REAL`, `VARCHAR(64) -> VARCHAR(32)`, `TIMESTAMP <-> TIMESTAMPTZ`) -> blocking `DQT205`.
-- Pure trailing column append through `SELECT *` / `alias.*` with an identical prefix contract -> warning `DQT215` (non-blocking under default `--fail-on breaking`; escalated to blocking under `--dual-read` or `--fail-on warning`). Removal, rename, reorder, or type/modifier change -> blocking `DQT213`.
+- Pure trailing column append through `SELECT *` / `alias.*` with an identical prefix contract -> warning `DQT215` (non-blocking under default `--fail-on breaking`; escalated to blocking under `--dual-read` or `--fail-on warning`). Removal, rename, reorder, or type/modifier change -> blocking `DQT213`. Combining `--dual-read` or `--strict-coercion` with `--fail-on none` is rejected with exit `2`.
+- Baseline query parse or typecheck failures (including `WITH RECURSIVE`, `NULLIF` arity errors, and invalid window placements) emit always-blocking incomplete-tier `DQT200` (`origin: "baseline"`, SARIF `executionSuccessful: false`) while still replaying and reporting migration DDL hazards (`DQT201..DQT208`) and valid queries.
 - Pre-existing baseline coercion warnings at `S0` are tagged `origin: "baseline"` and do not fail `migrate --strict-coercion`; only new per-step regressions (`DQT214`) escalate under `--strict-coercion`.
 
 ## SARIF 2.1.0, UTF-8 Spans & Anti-DoS Limits
@@ -132,9 +133,9 @@ SQL
 - **Hard Anti-DoS Ceilings (`src/v2/limits.rs`):**
   - Input bytes: default `262,144`, hard cap `1,048,576` (`DQT001`)
   - Tokens: `32,768`; word length: `64` bytes (`DQT002`)
-  - Nesting & AST height: default `64`, hard cap `128` (`DQT004`) with flat n-ary left-to-right chains (`+`/`-`, `*`/`/`, `||`, `AND`, `OR`) and iterative explicit-stack `Expr::Drop`
+  - Nesting & AST height: default `64`, hard cap `128` (`DQT004`) with flat n-ary left-to-right chains (`+`/`-`, `*`/`/`, `||`, `AND`, `OR`), depth-guarded precedence climbing, iterative explicit-stack CTE parsing/checking, and iterative `Expr::Drop` / `SelectQuery::Drop` (verified on 1 MiB stacks in both debug and release builds)
   - AST nodes: `16,384` (`check`), `65,536` (`migrate`) (`DQT005`)
-  - Catalog & query bounds: `256` tables, `128` columns/table, `32` CTEs (bound once), `16` joins, `256` expanded select items (enforced post-star-expansion), `256` migration steps, `256` queries, `1,048,576` migration work units (`DQT005`)
+  - Catalog & query bounds: `256` tables, `128` columns/table, `32` CTEs per `WITH` clause (bound once; nested `WITH` depth bounded by `--max-depth <= 128`), `16` joins, `256` expanded select items (enforced post-star-expansion), `256` migration steps, `256` queries, `4,194,304` migration work units (`256 x 256 x 64`, calibrated empirically so a 256-step x 256-query 4-predicate `WHERE` bundle uses 1,245,184 units / 29.7% of budget in ~68 ms; `DQT005` on breach)
   - Diagnostics: `1,024` blocking-first truncation preserving untruncated `blocking_count` + `DQT007` note.
 
 ## Measured Offline Benchmarks (`scripts/bench.py --check-perf`)
@@ -143,13 +144,14 @@ Measured offline on Linux x86_64 (`cargo build --release --locked --offline`, 9 
 
 | Workload | Input Bytes | p50 (ms) | p95 (ms) |
 |---|---:|---:|---:|
-| `check_200t_2000c_json` (200 tables, 2,000 cols, CTEs + windows) | 53,929 | 6.58 | 9.04 |
-| `check_200t_2000c_sarif` (200 tables, 2,000 cols, SARIF 2.1.0) | 53,929 | 1.44 | 1.57 |
-| `migrate_50s_50q_json` (50 tables, 50 steps, 50 window queries) | 19,926 | 2.78 | 3.02 |
-| `migrate_50s_50q_sarif` (50 tables, 50 steps, 50 window queries) | 19,926 | 4.50 | 7.51 |
-| `scale_100t_json` (100 tables, 1,000 cols) | 27,229 | 5.32 | 7.72 |
+| `check_200t_2000c_json` (200 tables, 2,000 cols, CTEs + windows) | 53,929 | 1.70 | 1.97 |
+| `check_200t_2000c_sarif` (200 tables, 2,000 cols, SARIF 2.1.0) | 53,929 | 1.38 | 2.43 |
+| `migrate_50s_50q_json` (50 tables, 50 steps, 50 window queries) | 19,926 | 2.55 | 2.66 |
+| `migrate_50s_50q_sarif` (50 tables, 50 steps, 50 window queries) | 19,926 | 2.45 | 3.00 |
+| `migrate_256s_256q_where4_json` (256 steps, 256 4-pred `WHERE` queries, 1,245,184 work units) | 36,849 | 68.47 | 69.78 |
+| `scale_100t_json` (100 tables, 1,000 cols) | 27,229 | 0.91 | 2.05 |
 
-Linear scaling (`check_200t / check_100t` p50 ratio): `1.24x`.
+Linear scaling (`check_200t / check_100t` p50 ratio): `1.87x`.
 
 ## Offline Build & Verification
 

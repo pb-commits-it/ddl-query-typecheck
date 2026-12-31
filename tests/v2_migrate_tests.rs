@@ -6,6 +6,8 @@ use ddl_query_typecheck::v2::migrate::{
     analyze_migration_bundle, analyze_migration_files, natural_cmp, FailOn, MigrateConfig,
     MultiFileCliError,
 };
+use ddl_query_typecheck::v2::render_sarif::render_migrate_sarif;
+use ddl_query_typecheck::v2::span::RuleTier;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -324,6 +326,188 @@ fn c3_multifile_natural_sort_non_sql_reporting_and_aggregate_budget() {
     assert!(!bad_dir.ok && !bad_dir.analysis_complete);
     assert_eq!(bad_dir.diagnostics[0].rule_id, "DQT009");
     assert!(bad_dir.diagnostics[0].artifact.ends_with("0003_upper.SQL"));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn migrate_baseline_query_parse_errors_emit_dqt200_and_report_ddl_hazards() {
+    let bad_queries = [
+        (
+            "recursive_cte",
+            "WITH RECURSIVE r AS (SELECT id FROM t) SELECT id FROM r;",
+        ),
+        ("nullif_arity", "SELECT NULLIF(id, 1, 2) AS x FROM t;"),
+        ("coalesce_over", "SELECT COALESCE(id) OVER () AS x FROM t;"),
+        ("baseline_typecheck", "SELECT missing_col FROM t;"),
+    ];
+
+    for (label, bad_q) in bad_queries {
+        let bundle = format!(
+            concat!(
+                "-- @schema app\n",
+                "CREATE TABLE t (id INT NOT NULL, v INT NOT NULL);\n",
+                "CREATE TABLE u (id INT NOT NULL);\n",
+                "-- @migration m_drop_and_lossy\n",
+                "DROP TABLE u;\n",
+                "ALTER TABLE t ALTER COLUMN v TYPE REAL;\n",
+                "-- @query q_ok\n",
+                "SELECT id FROM t;\n",
+                "-- @query q_bad\n",
+                "{bad_q}\n"
+            ),
+            bad_q = bad_q
+        );
+
+        for fail_on in [FailOn::Breaking, FailOn::None] {
+            let res = analyze_migration_bundle(
+                bundle.as_bytes(),
+                &MigrateConfig {
+                    fail_on,
+                    ..MigrateConfig::default()
+                },
+            );
+            assert!(
+                !res.ok,
+                "{label} ({fail_on:?}): expected ok=false, got {:?}",
+                res.diagnostics
+            );
+            assert!(
+                !res.analysis_complete,
+                "{label} ({fail_on:?}): expected analysis_complete=false"
+            );
+            assert!(
+                res.diagnostics.iter().any(|d| d.rule_id == "DQT200"
+                    && d.tier == RuleTier::Incomplete
+                    && d.origin.as_deref() == Some("baseline")
+                    && d.query_id.as_deref() == Some("q_bad")),
+                "{label} ({fail_on:?}): expected incomplete-tier DQT200 for q_bad, got {:?}",
+                res.diagnostics
+            );
+            // DDL hazards in m_drop_and_lossy MUST still be analyzed and reported!
+            assert!(
+                res.diagnostics
+                    .iter()
+                    .any(|d| d.rule_id == "DQT202"
+                        && d.step_id.as_deref() == Some("m_drop_and_lossy")),
+                "{label} ({fail_on:?}): expected DQT202 DDL hazard alongside bad query, got {:?}",
+                res.diagnostics
+            );
+            assert!(
+                res.diagnostics
+                    .iter()
+                    .any(|d| d.rule_id == "DQT205"
+                        && d.step_id.as_deref() == Some("m_drop_and_lossy")),
+                "{label} ({fail_on:?}): expected DQT205 DDL hazard alongside bad query, got {:?}",
+                res.diagnostics
+            );
+            assert_eq!(
+                res.steps.len(),
+                1,
+                "{label}: migration step must be replayed"
+            );
+            assert_eq!(res.queries.len(), 2);
+            assert!(res.queries[0].compatible);
+            assert!(!res.queries[1].compatible);
+
+            let sarif = render_migrate_sarif(&res);
+            assert!(
+                sarif.contains("\"executionSuccessful\":false,\"exitCode\":1"),
+                "{label} ({fail_on:?}): SARIF must mark executionSuccessful=false & exitCode=1"
+            );
+            assert!(sarif.contains("\"ruleId\":\"DQT200\""));
+            assert!(sarif.contains("\"ruleId\":\"DQT202\""));
+            assert!(sarif.contains("\"ruleId\":\"DQT205\""));
+            assert!(sarif
+                .contains("\"toolExecutionNotifications\":[{\"descriptor\":{\"id\":\"DQT200\"}"));
+        }
+    }
+}
+
+#[test]
+fn migrate_rename_then_add_not_null_same_step_and_multifile_delimiters() {
+    // Renaming a pre-existing table and adding NOT NULL without DEFAULT in the same step
+    // must emit both DQT204 and DQT201.
+    let bundle = concat!(
+        "-- @schema s\n",
+        "CREATE TABLE old_tbl (id INT NOT NULL);\n",
+        "-- @migration step_rename_add\n",
+        "ALTER TABLE old_tbl RENAME TO new_tbl;\n",
+        "ALTER TABLE new_tbl ADD COLUMN req INT NOT NULL;\n"
+    );
+    let res = analyze_migration_bundle(bundle.as_bytes(), &MigrateConfig::default());
+    assert!(!res.ok);
+    assert!(res.diagnostics.iter().any(|d| d.rule_id == "DQT204"));
+    assert!(
+        res.diagnostics.iter().any(|d| d.rule_id == "DQT201"),
+        "expected DQT201 after same-step table rename, got {:?}",
+        res.diagnostics
+    );
+
+    // Multi-file single-file --migrations (with and without directives) and --queries delimiters
+    let root = fresh_temp_dir("delimiters");
+    let schema_p = root.join("app_schema.sql");
+    fs::write(
+        &schema_p,
+        "CREATE TABLE t (id INT NOT NULL, v INT NOT NULL);\n",
+    )
+    .expect("schema");
+
+    // (a) Directive-delimited single migrations file + directive-delimited queries file
+    let mig_dir_file = root.join("all_migs.sql");
+    fs::write(
+        &mig_dir_file,
+        "-- @migration step_one\nALTER TABLE t ADD COLUMN a INT;\n-- @migration step_two\nALTER TABLE t ADD COLUMN b TEXT;\n",
+    )
+    .expect("mig dir file");
+    let q_dir_file = root.join("named_queries.sql");
+    fs::write(
+        &q_dir_file,
+        "-- @query read_id\nSELECT id FROM t;\n-- @query read_val\nSELECT id, v FROM t;\n",
+    )
+    .expect("q dir file");
+    let r_dir = analyze_migration_files(
+        &schema_p,
+        &mig_dir_file,
+        Some(&q_dir_file),
+        &MigrateConfig::default(),
+    )
+    .expect("dir-delimited multifile");
+    assert!(r_dir.ok, "unexpected failure: {:?}", r_dir.diagnostics);
+    let s_ids: Vec<&str> = r_dir.steps.iter().map(|s| s.step_id.as_str()).collect();
+    let q_ids: Vec<&str> = r_dir.queries.iter().map(|q| q.query_id.as_str()).collect();
+    assert_eq!(s_ids, vec!["step_one", "step_two"]);
+    assert_eq!(q_ids, vec!["read_id", "read_val"]);
+
+    // (b) Directive-free single migrations file (filename stem as step ID) + semicolon-delimited queries (q001, q002)
+    let mig_plain = root.join("001_add_note.sql");
+    fs::write(&mig_plain, "ALTER TABLE t ADD COLUMN note TEXT;\n").expect("mig plain");
+    let q_plain = root.join("plain_queries.sql");
+    fs::write(&q_plain, "SELECT id FROM t;\nSELECT id, v FROM t;\n").expect("q plain");
+    let r_plain = analyze_migration_files(
+        &schema_p,
+        &mig_plain,
+        Some(&q_plain),
+        &MigrateConfig::default(),
+    )
+    .expect("plain multifile");
+    assert!(r_plain.ok, "unexpected failure: {:?}", r_plain.diagnostics);
+    assert_eq!(
+        r_plain
+            .steps
+            .iter()
+            .map(|s| s.step_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["001_add_note"]
+    );
+    assert_eq!(
+        r_plain
+            .queries
+            .iter()
+            .map(|q| q.query_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["q001", "q002"]
+    );
 
     let _ = fs::remove_dir_all(&root);
 }

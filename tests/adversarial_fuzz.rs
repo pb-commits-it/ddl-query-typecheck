@@ -196,23 +196,97 @@ fn c5_exact_hard_max_depth_on_1mib_stack_thread() {
             };
             let make_right_sub = |n: usize| {
                 // Each `1 - (...)` adds 2 levels (AddChain + Paren)
+                format!("SELECT {}1{} AS x;", "1 - (".repeat(n), ")".repeat(n))
+            };
+            let make_nullif = |n: usize| {
                 format!(
                     "SELECT {}1{} AS x;",
-                    "1 - (".repeat(n),
+                    "NULLIF(".repeat(n),
+                    ", 0)".repeat(n)
+                )
+            };
+            let make_nested_cte = |n: usize| {
+                format!(
+                    "CREATE TABLE t (a INT NOT NULL); {}SELECT a FROM t{} AS out_col;",
+                    "WITH c AS (".repeat(n),
+                    ") SELECT a FROM c".repeat(n)
+                )
+                .replace(" AS out_col;", ";")
+            };
+            let make_mixed_legal = |n: usize| {
+                // Each `1 + 2 * (` adds 3 levels (AddChain -> MulChain -> Paren):
+                // 42 reps = 126 + leaf(1) = 127 <= 128; adding outer `-` reaches exact 128.
+                format!(
+                    "SELECT {}1{} AS x;",
+                    "1 + 2 * (".repeat(n),
+                    ")".repeat(n)
+                )
+            };
+            let make_mixed_all_tiers = |n: usize| {
+                format!(
+                    "CREATE TABLE t (a INT NOT NULL, b BOOL NOT NULL, s TEXT NOT NULL); SELECT {}a{} AS x FROM t;",
+                    "b OR b AND a = a || s + a * (".repeat(n),
                     ")".repeat(n)
                 )
             };
 
             let exact_cases: Vec<(&str, String, String)> = vec![
-                ("parens", make_parens(HARD_MAX_DEPTH - 1), make_parens(HARD_MAX_DEPTH)),
-                ("unary_neg", make_neg(HARD_MAX_DEPTH - 1), make_neg(HARD_MAX_DEPTH)),
-                ("unary_not", make_not(HARD_MAX_DEPTH - 1), make_not(HARD_MAX_DEPTH)),
-                ("case", make_case(HARD_MAX_DEPTH - 1), make_case(HARD_MAX_DEPTH)),
-                ("coalesce", make_coalesce(HARD_MAX_DEPTH - 1), make_coalesce(HARD_MAX_DEPTH)),
-                ("cast", make_cast(HARD_MAX_DEPTH - 1), make_cast(HARD_MAX_DEPTH)),
-                ("window", make_window(HARD_MAX_DEPTH - 2), make_window(HARD_MAX_DEPTH - 1)),
+                (
+                    "parens",
+                    make_parens(HARD_MAX_DEPTH - 1),
+                    make_parens(HARD_MAX_DEPTH),
+                ),
+                (
+                    "unary_neg",
+                    make_neg(HARD_MAX_DEPTH - 1),
+                    make_neg(HARD_MAX_DEPTH),
+                ),
+                (
+                    "unary_not",
+                    make_not(HARD_MAX_DEPTH - 1),
+                    make_not(HARD_MAX_DEPTH),
+                ),
+                (
+                    "case",
+                    make_case(HARD_MAX_DEPTH - 1),
+                    make_case(HARD_MAX_DEPTH),
+                ),
+                (
+                    "coalesce",
+                    make_coalesce(HARD_MAX_DEPTH - 1),
+                    make_coalesce(HARD_MAX_DEPTH),
+                ),
+                (
+                    "nullif",
+                    make_nullif(HARD_MAX_DEPTH - 1),
+                    make_nullif(HARD_MAX_DEPTH),
+                ),
+                (
+                    "cast",
+                    make_cast(HARD_MAX_DEPTH - 1),
+                    make_cast(HARD_MAX_DEPTH),
+                ),
+                (
+                    "window",
+                    make_window(HARD_MAX_DEPTH - 2),
+                    make_window(HARD_MAX_DEPTH - 1),
+                ),
                 ("where_tree", make_where(63), make_where(64)),
                 ("right_sub", make_right_sub(63), make_right_sub(64)),
+                (
+                    "nested_cte_127",
+                    make_nested_cte(HARD_MAX_DEPTH - 1),
+                    make_nested_cte(HARD_MAX_DEPTH),
+                ),
+                (
+                    "mixed_add_mul_paren_128",
+                    format!(
+                        "SELECT -({}1{}) AS x;",
+                        "1 + 2 * (".repeat(41),
+                        ")".repeat(41)
+                    ),
+                    make_mixed_legal(43),
+                ),
             ];
 
             for (label, ok_sql, over_sql) in exact_cases {
@@ -229,6 +303,79 @@ fn c5_exact_hard_max_depth_on_1mib_stack_thread() {
                     r_over.diagnostics
                 );
             }
+
+            // Full 7-tier mixed-precedence nesting at 128 levels must return DQT004 without overflowing
+            let mixed_128 = make_mixed_all_tiers(HARD_MAX_DEPTH);
+            let r_mixed = check_sql(mixed_128.as_bytes(), &cfg);
+            assert!(
+                !r_mixed.ok && r_mixed.diagnostics[0].rule_id == "DQT004",
+                "128-level mixed-precedence expected DQT004, got {:?}",
+                r_mixed.diagnostics
+            );
+
+            // 127-level nested function calls and 128-level nested OVER (ORDER BY / PARTITION BY)
+            // must not overflow a 1 MiB debug stack thread
+            let nested_sum = format!(
+                "CREATE TABLE t (id INT NOT NULL); SELECT {}id{} AS x FROM t;",
+                "SUM(".repeat(HARD_MAX_DEPTH - 1),
+                ")".repeat(HARD_MAX_DEPTH - 1)
+            );
+            let r_sum = check_sql(nested_sum.as_bytes(), &cfg);
+            assert!(!r_sum.ok && r_sum.diagnostics[0].rule_id == "DQT112");
+
+            let nested_over_order = format!(
+                "CREATE TABLE t (id INT NOT NULL); SELECT {}id{} AS x FROM t;",
+                "COUNT(*) OVER (ORDER BY ".repeat(HARD_MAX_DEPTH),
+                ")".repeat(HARD_MAX_DEPTH)
+            );
+            let r_oo = check_sql(nested_over_order.as_bytes(), &cfg);
+            assert!(
+                !r_oo.ok && r_oo.diagnostics[0].rule_id == "DQT004",
+                "nested OVER ORDER BY 128 expected DQT004, got {:?}",
+                r_oo.diagnostics
+            );
+
+            let nested_over_part = format!(
+                "CREATE TABLE t (id INT NOT NULL); SELECT {}id{} AS x FROM t;",
+                "COUNT(*) OVER (PARTITION BY ".repeat(HARD_MAX_DEPTH),
+                ")".repeat(HARD_MAX_DEPTH)
+            );
+            let r_op = check_sql(nested_over_part.as_bytes(), &cfg);
+            assert!(
+                !r_op.ok && r_op.diagnostics[0].rule_id == "DQT004",
+                "nested OVER PARTITION BY 128 expected DQT004, got {:?}",
+                r_op.diagnostics
+            );
+
+            // Also verify 127-level nested CTE and 128-level mixed precedence through migrate mode on 1 MiB stack
+            let cte_mig = format!(
+                "-- @schema s\nCREATE TABLE t (a INT NOT NULL);\n-- @migration m_ok\nALTER TABLE t ADD COLUMN b INT;\n-- @query q_cte\n{}SELECT a FROM t{};\n",
+                "WITH c AS (".repeat(HARD_MAX_DEPTH - 1),
+                ") SELECT a FROM c".repeat(HARD_MAX_DEPTH - 1)
+            );
+            let mig_cfg = MigrateConfig {
+                max_depth: HARD_MAX_DEPTH,
+                max_bytes: HARD_MAX_BYTES,
+                ..MigrateConfig::default()
+            };
+            let r_cmig = analyze_migration_bundle(cte_mig.as_bytes(), &mig_cfg);
+            assert!(
+                r_cmig.ok,
+                "127-level nested CTE in migrate failed: {:?}",
+                r_cmig.diagnostics
+            );
+
+            let mixed_mig = format!(
+                "-- @schema s\nCREATE TABLE t (a INT NOT NULL, b BOOL NOT NULL, s TEXT NOT NULL);\n-- @query q_mix\nSELECT {}a{} AS x FROM t;\n",
+                "b OR b AND a = a || s + a * (".repeat(HARD_MAX_DEPTH),
+                ")".repeat(HARD_MAX_DEPTH)
+            );
+            let r_mmig = analyze_migration_bundle(mixed_mig.as_bytes(), &mig_cfg);
+            assert!(
+                !r_mmig.ok && r_mmig.diagnostics[0].rule_id == "DQT004",
+                "128-level mixed-precedence in migrate expected DQT004, got {:?}",
+                r_mmig.diagnostics
+            );
         })
         .expect("spawn 1 MiB stack thread");
 
@@ -445,10 +592,122 @@ fn c5_migrate_work_budget_exact_boundary_and_linearity() {
     assert!(!over_one.ok && !over_one.analysis_complete);
     assert_eq!(over_one.diagnostics[0].rule_id, "DQT005");
 
-    // Verify MAX_MIGRATE_WORK_UNITS admits 256 x 256 simple queries cleanly
+    // Verify real MAX_MIGRATE_WORK_UNITS constant directly (exact budget passes, budget+1 -> DQT005):
+    // 1. Realistic 256-step x 256-query 4-predicate WHERE bundle (1,245,184 units << 4,194,304) passes!
     const {
-        assert!(256 * 256 * 3 <= MAX_MIGRATE_WORK_UNITS);
+        assert!(MAX_MIGRATE_WORK_UNITS == 4_194_304);
+        assert!(256 * 256 * 19 < MAX_MIGRATE_WORK_UNITS);
     }
+    let mut where4 = String::from(concat!(
+        "-- @schema cal\n",
+        "CREATE TABLE t0 (id INT NOT NULL, c1 INT NOT NULL, c2 INT NOT NULL, c3 INT NOT NULL, c4 INT NOT NULL);\n",
+        "CREATE TABLE t1 (id INT NOT NULL);\n",
+        "CREATE TABLE t2 (id INT NOT NULL);\n",
+        "CREATE TABLE t3 (id INT NOT NULL);\n"
+    ));
+    for s in 0..256 {
+        let _ = write!(
+            where4,
+            "-- @migration s{s:03}\nALTER TABLE t{} ADD COLUMN e{s:03} INT;\n",
+            s % 4
+        );
+    }
+    for q in 0..256 {
+        let _ = write!(
+            where4,
+            "-- @query q{q:03}\nSELECT id FROM t0 WHERE c1 = 1 AND c2 = 2 AND c3 = 3 AND c4 = 4;\n"
+        );
+    }
+    let r_w4 = analyze_migration_bundle(where4.as_bytes(), &MigrateConfig::default());
+    assert!(
+        r_w4.ok,
+        "256x256 4-predicate WHERE bundle must pass under calibrated MAX_MIGRATE_WORK_UNITS: {:?}",
+        r_w4.diagnostics
+    );
+
+    // 2. Exact MAX_MIGRATE_WORK_UNITS (4,194,304 = 256 steps x 4 queries of 4,096 AST nodes) passes!
+    let make_chain_query = |target_nodes: usize| {
+        // `SELECT 1+1+...+1 AS x FROM t0;`: 2*terms + 2 nodes (even).
+        // `SELECT (1)+1+...+1 AS x FROM t0;`: 2*terms + 3 nodes (odd).
+        if target_nodes % 2 == 0 {
+            let terms = (target_nodes - 2) / 2;
+            let mut s = String::from("SELECT ");
+            for i in 0..terms {
+                if i > 0 {
+                    s.push('+');
+                }
+                s.push('1');
+            }
+            s.push_str(" AS x FROM t0;\n");
+            s
+        } else {
+            let terms = (target_nodes - 3) / 2;
+            let mut s = String::from("SELECT (1)");
+            for _ in 1..terms {
+                s.push_str("+1");
+            }
+            s.push_str(" AS x FROM t0;\n");
+            s
+        }
+    };
+
+    let mut exact_real = String::from(concat!(
+        "-- @schema exact_budget\n",
+        "CREATE TABLE t0 (id INT NOT NULL);\n",
+        "CREATE TABLE t1 (id INT NOT NULL);\n",
+        "CREATE TABLE t2 (id INT NOT NULL);\n",
+        "CREATE TABLE t3 (id INT NOT NULL);\n"
+    ));
+    for s in 0..256 {
+        let _ = write!(
+            exact_real,
+            "-- @migration s{s:03}\nALTER TABLE t{} ADD COLUMN e{s:03} INT;\n",
+            s % 4
+        );
+    }
+    let q_4096 = make_chain_query(4_096);
+    for q in 0..4 {
+        let _ = write!(exact_real, "-- @query q{q}\n{q_4096}");
+    }
+    let r_exact_real = analyze_migration_bundle(exact_real.as_bytes(), &MigrateConfig::default());
+    assert!(
+        r_exact_real.ok,
+        "exact MAX_MIGRATE_WORK_UNITS ({MAX_MIGRATE_WORK_UNITS}) must pass: {:?}",
+        r_exact_real.diagnostics
+    );
+
+    // 3. Exact MAX_MIGRATE_WORK_UNITS + 1 (4,194,305 = 255 * 16,448 + 65) raises DQT005!
+    let mut over_real = String::from(concat!(
+        "-- @schema over_budget\n",
+        "CREATE TABLE t0 (id INT NOT NULL);\n",
+        "CREATE TABLE t1 (id INT NOT NULL);\n",
+        "CREATE TABLE t2 (id INT NOT NULL);\n",
+        "CREATE TABLE t3 (id INT NOT NULL);\n"
+    ));
+    for s in 0..256 {
+        let _ = write!(
+            over_real,
+            "-- @migration s{s:03}\nALTER TABLE t{} ADD COLUMN e{s:03} INT;\n",
+            s % 4
+        );
+    }
+    let q_65 = make_chain_query(65);
+    let q_4095 = make_chain_query(4_095);
+    let _ = write!(over_real, "-- @query q0\n{q_65}");
+    let _ = write!(over_real, "-- @query q1\n{q_4096}");
+    let _ = write!(over_real, "-- @query q2\n{q_4096}");
+    let _ = write!(over_real, "-- @query q3\n{q_4096}");
+    let _ = write!(over_real, "-- @query q4\n{q_4095}");
+    let r_over_real = analyze_migration_bundle(over_real.as_bytes(), &MigrateConfig::default());
+    assert!(!r_over_real.ok && !r_over_real.analysis_complete);
+    assert_eq!(r_over_real.diagnostics[0].rule_id, "DQT005");
+    assert!(
+        r_over_real.diagnostics[0]
+            .message
+            .contains("4194305 > 4194304"),
+        "expected exact budget+1 message, got {:?}",
+        r_over_real.diagnostics[0].message
+    );
 
     // Deterministic O(N) token & AST operation-count linearity check (zero wall-clock assertions)
     let make_n_tables = |n: usize| {

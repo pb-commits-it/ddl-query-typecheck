@@ -371,7 +371,9 @@ def check_repo(repo, bin_path, strict_public):
             failures.append(f"[3] {rel}: {len(hit_lines)} matching lines {hit_lines}")
 
     rules_rs = repo / "src" / "v2" / "rules.rs"
-    if rules_rs.is_file():
+    if not rules_rs.is_file():
+        failures.append("[3] missing required rule catalog: src/v2/rules.rs")
+    else:
         rules_text = rules_rs.read_bytes().decode("ascii", errors="replace")
         for lit in extract_rust_string_literals(rules_text):
             hits = SHORT_CODE_RE.findall(lit)
@@ -379,6 +381,10 @@ def check_repo(repo, bin_path, strict_public):
                 failures.append(
                     f"[3] src/v2/rules.rs string literal matched short codes: {hits}"
                 )
+
+    for required_svg in ("docs/assets/architecture.svg", "docs/assets/migration-impact.svg"):
+        if required_svg not in rel_paths:
+            failures.append(f"[3] missing required SVG plate: {required_svg}")
 
     # Validate SVG XML well-formedness for docs/assets/*.svg
     for rel in rel_paths:
@@ -448,7 +454,9 @@ def check_repo(repo, bin_path, strict_public):
                     )
 
                 v2_contract_py = repo / "tests" / "v2_contract.py"
-                if v2_contract_py.is_file():
+                if not v2_contract_py.is_file():
+                    failures.append("[4] missing tests/v2_contract.py")
+                else:
                     v2_proc = subprocess.run(
                         [sys.executable, "-I", "-B", str(v2_contract_py), "--bin", str(bin_path)],
                         capture_output=True,

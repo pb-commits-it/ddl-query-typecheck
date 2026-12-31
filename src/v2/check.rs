@@ -777,26 +777,92 @@ impl<'a> QueryChecker<'a, '_> {
         outer_ctes: &BTreeMap<String, TableSchema>,
         allow_positional_unnamed: bool,
     ) -> DiagResult<Vec<OutputCol>> {
-        let mut ctes = outer_ctes.clone();
-        let mut local_cte_names = BTreeSet::new();
+        let saved_depth = self.depth;
+        let res = self.check_query_iter(query, outer_ctes, allow_positional_unnamed);
+        self.depth = saved_depth;
+        res
+    }
 
-        for cte in &query.ctes {
-            if !local_cte_names.insert(cte.name.name.clone()) {
-                return Err(self.err(
-                    "DQT113",
-                    "duplicate_cte",
-                    format!("duplicate CTE name '{}'", cte.name.name),
-                    cte.name.span,
-                ));
+    fn check_query_iter(
+        &mut self,
+        root_query: &SelectQuery,
+        outer_ctes: &BTreeMap<String, TableSchema>,
+        allow_positional_unnamed: bool,
+    ) -> DiagResult<Vec<OutputCol>> {
+        struct CteCheckFrame<'q> {
+            query: &'q SelectQuery,
+            allow_positional_unnamed: bool,
+            ctes: BTreeMap<String, TableSchema>,
+            local_cte_names: BTreeSet<String>,
+            next_cte_idx: usize,
+        }
+
+        let mut frames = vec![CteCheckFrame {
+            query: root_query,
+            allow_positional_unnamed,
+            ctes: outer_ctes.clone(),
+            local_cte_names: BTreeSet::new(),
+            next_cte_idx: 0,
+        }];
+
+        loop {
+            let need_child = {
+                let Some(top) = frames.last_mut() else {
+                    return Ok(Vec::new());
+                };
+                if top.next_cte_idx < top.query.ctes.len() {
+                    let cte = &top.query.ctes[top.next_cte_idx];
+                    if !top.local_cte_names.insert(cte.name.name.clone()) {
+                        return Err(self.err(
+                            "DQT113",
+                            "duplicate_cte",
+                            format!("duplicate CTE name '{}'", cte.name.name),
+                            cte.name.span,
+                        ));
+                    }
+                    if self.depth >= self.max_depth {
+                        return Err(self.err(
+                            "DQT004",
+                            "depth_limit",
+                            format!(
+                                "typecheck nesting exceeded maximum depth {}",
+                                self.max_depth
+                            ),
+                            cte.span,
+                        ));
+                    }
+                    self.depth += 1;
+                    let has_explicit_aliases = !cte.col_aliases.is_empty();
+                    let child_ctes = top.ctes.clone();
+                    Some(CteCheckFrame {
+                        query: &cte.query,
+                        allow_positional_unnamed: has_explicit_aliases,
+                        ctes: child_ctes,
+                        local_cte_names: BTreeSet::new(),
+                        next_cte_idx: 0,
+                    })
+                } else {
+                    None
+                }
+            };
+
+            if let Some(child) = need_child {
+                frames.push(child);
+                continue;
             }
-            let has_explicit_aliases = !cte.col_aliases.is_empty();
-            // Inside CTE body, previously defined CTEs shadow base tables, while a CTE
-            // with the same name as a base table resolves to the base table (non-recursive).
-            let mut cols = self.with_depth(cte.span, |this| {
-                this.check_query(&cte.query, &ctes, has_explicit_aliases)
-            })?;
 
-            if has_explicit_aliases {
+            let Some(frame) = frames.pop() else {
+                return Ok(Vec::new());
+            };
+            let mut cols =
+                self.check_query_body(frame.query, &frame.ctes, frame.allow_positional_unnamed)?;
+
+            let Some(parent) = frames.last_mut() else {
+                return Ok(cols);
+            };
+            self.depth -= 1;
+            let cte = &parent.query.ctes[parent.next_cte_idx];
+            if !cte.col_aliases.is_empty() {
                 if cte.col_aliases.len() != cols.len() {
                     return Err(self.err(
                         "DQT114",
@@ -834,7 +900,7 @@ impl<'a> QueryChecker<'a, '_> {
                 })
                 .collect();
 
-            ctes.insert(
+            parent.ctes.insert(
                 cte.name.name.clone(),
                 TableSchema {
                     name: cte.name.name.clone(),
@@ -842,14 +908,23 @@ impl<'a> QueryChecker<'a, '_> {
                     is_cte: true,
                 },
             );
+            parent.next_cte_idx += 1;
         }
+    }
 
+    #[inline(never)]
+    fn check_query_body(
+        &mut self,
+        query: &SelectQuery,
+        ctes: &BTreeMap<String, TableSchema>,
+        allow_positional_unnamed: bool,
+    ) -> DiagResult<Vec<OutputCol>> {
         // Bind FROM + JOINs
         let mut bindings: Vec<Binding> = Vec::new();
         if let Some(from) = &query.from {
-            bindings.push(self.bind_table_ref(&ctes, from)?);
+            bindings.push(self.bind_table_ref(ctes, from)?);
             for join in &query.joins {
-                let right = self.bind_table_ref(&ctes, &join.rel)?;
+                let right = self.bind_table_ref(ctes, &join.rel)?;
                 let vis_span = join
                     .rel
                     .alias

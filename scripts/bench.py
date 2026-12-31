@@ -90,6 +90,24 @@ def build_migration_replay_bundle(table_count, step_count, query_count):
     return ("\n".join(lines) + "\n").encode("ascii")
 
 
+def build_max_legal_where4_bundle(step_count, query_count):
+    """Build a 256x256 realistic 4-predicate WHERE bundle (19 AST nodes/query = 1,245,184 units)."""
+    lines = [
+        "-- @schema max_legal_calibration",
+        "CREATE TABLE t0 (id INT NOT NULL, c1 INT NOT NULL, c2 INT NOT NULL, c3 INT NOT NULL, c4 INT NOT NULL);",
+        "CREATE TABLE t1 (id INT NOT NULL);",
+        "CREATE TABLE t2 (id INT NOT NULL);",
+        "CREATE TABLE t3 (id INT NOT NULL);",
+    ]
+    for s_idx in range(step_count):
+        lines.append(f"-- @migration step_{s_idx:03d}")
+        lines.append(f"ALTER TABLE t{s_idx % 4} ADD COLUMN ext_{s_idx:03d} INT;")
+    for q_idx in range(query_count):
+        lines.append(f"-- @query q_{q_idx:03d}")
+        lines.append("SELECT id FROM t0 WHERE c1 = 1 AND c2 = 2 AND c3 = 3 AND c4 = 4;")
+    return ("\n".join(lines) + "\n").encode("ascii")
+
+
 def run_timed(label, bin_path, args, payload, repeats):
     samples_ms = []
     first_out = None
@@ -163,6 +181,7 @@ def main(argv):
         sql_200 = build_large_schema_check_sql(200, 10)
         sql_100 = build_large_schema_check_sql(100, 10)
         mig_50 = build_migration_replay_bundle(50, 50, 50)
+        mig_256_where4 = build_max_legal_where4_bundle(256, 256)
 
         workloads = [
             (
@@ -184,6 +203,11 @@ def main(argv):
                 "migrate_50s_50q_sarif",
                 ["migrate", "--max-bytes", "1048576", "--format", "sarif"],
                 mig_50,
+            ),
+            (
+                "migrate_256s_256q_where4_json",
+                ["migrate", "--max-bytes", "1048576", "--format", "json"],
+                mig_256_where4,
             ),
             (
                 "scale_100t_json",

@@ -202,6 +202,14 @@ struct Parser<'a> {
 type NumericSpecParse = (Option<(u16, u16)>, Option<RawSpan>);
 type ExprRes = Result<(Box<Expr>, usize), Box<ParseError>>;
 
+struct CteParseFrame {
+    query_start: RawSpan,
+    ctes: Vec<CteDef>,
+    cte_name: Ident,
+    cte_col_aliases: Vec<Ident>,
+    cte_start: RawSpan,
+}
+
 enum InfixStep {
     More(Box<Expr>, usize),
     Done(Box<Expr>, usize),
@@ -250,19 +258,6 @@ impl<'a> Parser<'a> {
             ));
         }
         Ok(())
-    }
-
-    fn with_depth<T, F>(&mut self, span: RawSpan, f: F) -> Result<T, ParseError>
-    where
-        F: FnOnce(&mut Self) -> Result<T, ParseError>,
-    {
-        if self.depth >= self.max_depth {
-            return Err(ParseError::depth(self.max_depth, span));
-        }
-        self.depth += 1;
-        let res = f(self);
-        self.depth -= 1;
-        res
     }
 
     fn with_depth_expr(&mut self, span: RawSpan, min_bp: u8) -> ExprRes {
@@ -1003,36 +998,110 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_select_query(&mut self) -> Result<SelectQuery, ParseError> {
-        let start = self.peek().span;
-        self.debit_node(start)?;
+        let saved_depth = self.depth;
+        let res = self.parse_select_query_iter();
+        self.depth = saved_depth;
+        res
+    }
 
-        let mut ctes = Vec::new();
-        if self.eat_kw("with").is_some() {
-            if self.peek_kw("recursive") {
-                return Err(ParseError {
-                    rule_id: "DQT115",
-                    code: "recursive_cte_unsupported",
-                    message: "WITH RECURSIVE CTEs are not supported".to_string(),
-                    span: self.peek().span,
-                });
-            }
-            loop {
-                if ctes.len() >= MAX_CTES {
-                    return Err(ParseError::budget(
-                        format!("CTE count exceeded maximum of {MAX_CTES}"),
-                        self.peek().span,
-                    ));
+    fn parse_select_query_iter(&mut self) -> Result<SelectQuery, ParseError> {
+        let mut cte_stack: Vec<CteParseFrame> = Vec::new();
+
+        'outer: loop {
+            let start = self.peek().span;
+            self.debit_node(start)?;
+
+            if self.eat_kw("with").is_some() {
+                if self.peek_kw("recursive") {
+                    return Err(ParseError {
+                        rule_id: "DQT115",
+                        code: "recursive_cte_unsupported",
+                        message: "WITH RECURSIVE CTEs are not supported".to_string(),
+                        span: self.peek().span,
+                    });
                 }
-                let cte = self.with_depth(self.peek().span, |p| p.parse_cte_def())?;
-                ctes.push(cte);
+                if self.depth >= self.max_depth {
+                    return Err(ParseError::depth(self.max_depth, self.peek().span));
+                }
+                self.depth += 1;
+                let (cte_name, cte_col_aliases, cte_start) = self.parse_cte_header()?;
+                cte_stack.push(CteParseFrame {
+                    query_start: start,
+                    ctes: Vec::new(),
+                    cte_name,
+                    cte_col_aliases,
+                    cte_start,
+                });
+                continue 'outer;
+            }
+
+            let mut finished = self.parse_select_body(start, Vec::new())?;
+
+            while let Some(mut frame) = cte_stack.pop() {
+                self.depth -= 1;
+                let end = self.expect_rparen()?;
+                frame.ctes.push(CteDef {
+                    name: frame.cte_name,
+                    col_aliases: frame.cte_col_aliases,
+                    query: Box::new(finished),
+                    span: frame.cte_start.join(end),
+                });
+
+                if matches!(self.peek().kind, TokenKind::Comma) {
+                    self.advance();
+                    if frame.ctes.len() >= MAX_CTES {
+                        return Err(ParseError::budget(
+                            format!("CTE count exceeded maximum of {MAX_CTES}"),
+                            self.peek().span,
+                        ));
+                    }
+                    if self.depth >= self.max_depth {
+                        return Err(ParseError::depth(self.max_depth, self.peek().span));
+                    }
+                    self.depth += 1;
+                    let (cte_name, cte_col_aliases, cte_start) = self.parse_cte_header()?;
+                    frame.cte_name = cte_name;
+                    frame.cte_col_aliases = cte_col_aliases;
+                    frame.cte_start = cte_start;
+                    cte_stack.push(frame);
+                    continue 'outer;
+                }
+
+                finished = self.parse_select_body(frame.query_start, frame.ctes)?;
+            }
+
+            return Ok(finished);
+        }
+    }
+
+    #[inline(never)]
+    fn parse_cte_header(&mut self) -> Result<(Ident, Vec<Ident>, RawSpan), ParseError> {
+        let name = self.expect_ident()?;
+        let start = name.span;
+        let mut col_aliases = Vec::new();
+        if matches!(self.peek().kind, TokenKind::LParen) {
+            self.advance();
+            loop {
+                col_aliases.push(self.expect_ident()?);
                 if matches!(self.peek().kind, TokenKind::Comma) {
                     self.advance();
                     continue;
                 }
                 break;
             }
+            self.expect_rparen()?;
         }
+        self.expect_kw("as")?;
+        self.expect_lparen()?;
+        Ok((name, col_aliases, start))
+    }
 
+    #[inline(never)]
+    fn parse_select_body(
+        &mut self,
+        start: RawSpan,
+        ctes: Vec<CteDef>,
+    ) -> Result<SelectQuery, ParseError> {
         let select_sp = self.expect_kw("select")?;
         let mut distinct = false;
         if self.eat_kw("distinct").is_some() {
@@ -1082,7 +1151,7 @@ impl<'a> Parser<'a> {
         let where_clause = if self.eat_kw("where").is_some() {
             let (expr, _) = self.parse_expr()?;
             end = expr.span();
-            Some(expr)
+            Some(Box::new(expr))
         } else {
             None
         };
@@ -1105,7 +1174,7 @@ impl<'a> Parser<'a> {
         let having = if self.eat_kw("having").is_some() {
             let (expr, _) = self.parse_expr()?;
             end = expr.span();
-            Some(expr)
+            Some(Box::new(expr))
         } else {
             None
         };
@@ -1169,34 +1238,6 @@ impl<'a> Parser<'a> {
             having,
             order_by,
             limit,
-            span: start.join(end),
-        })
-    }
-
-    fn parse_cte_def(&mut self) -> Result<CteDef, ParseError> {
-        let name = self.expect_ident()?;
-        let start = name.span;
-        let mut col_aliases = Vec::new();
-        if matches!(self.peek().kind, TokenKind::LParen) {
-            self.advance();
-            loop {
-                col_aliases.push(self.expect_ident()?);
-                if matches!(self.peek().kind, TokenKind::Comma) {
-                    self.advance();
-                    continue;
-                }
-                break;
-            }
-            self.expect_rparen()?;
-        }
-        self.expect_kw("as")?;
-        self.expect_lparen()?;
-        let query = self.parse_select_query()?;
-        let end = self.expect_rparen()?;
-        Ok(CteDef {
-            name,
-            col_aliases,
-            query,
             span: start.join(end),
         })
     }
@@ -1486,7 +1527,7 @@ impl<'a> Parser<'a> {
                 TokenKind::Star => MulOp::Mul,
                 _ => MulOp::Div,
             };
-            let (rhs, rhs_h) = self.parse_expr_box(71)?;
+            let (rhs, rhs_h) = self.with_depth_expr(tok.span, 71)?;
             end = rhs.span();
             if rhs_h > max_h {
                 max_h = rhs_h;
@@ -1519,7 +1560,7 @@ impl<'a> Parser<'a> {
                 TokenKind::Plus => AddOp::Add,
                 _ => AddOp::Sub,
             };
-            let (rhs, rhs_h) = self.parse_expr_box(61)?;
+            let (rhs, rhs_h) = self.with_depth_expr(tok.span, 61)?;
             end = rhs.span();
             if rhs_h > max_h {
                 max_h = rhs_h;
@@ -1549,7 +1590,7 @@ impl<'a> Parser<'a> {
         while matches!(self.peek().kind, TokenKind::Concat) {
             let op_sp = self.advance().span;
             self.debit_node(op_sp)?;
-            let (rhs, rhs_h) = self.parse_expr_box(51)?;
+            let (rhs, rhs_h) = self.with_depth_expr(op_sp, 51)?;
             end = rhs.span();
             if rhs_h > max_h {
                 max_h = rhs_h;
@@ -1593,7 +1634,7 @@ impl<'a> Parser<'a> {
             TokenKind::Gt => CmpOp::Gt,
             _ => CmpOp::Gte,
         };
-        let (rhs, rhs_h) = self.parse_expr_box(41)?;
+        let (rhs, rhs_h) = self.with_depth_expr(tok.span, 41)?;
         let span = start.join(rhs.span());
         let h = self.check_height(lhs_h.max(rhs_h) + 1, span)?;
         if is_cmp_tok(&self.peek().kind) {
@@ -1616,7 +1657,7 @@ impl<'a> Parser<'a> {
         while self.peek_kw("and") {
             let op_sp = self.advance().span;
             self.debit_node(op_sp)?;
-            let (rhs, rhs_h) = self.parse_expr_box(21)?;
+            let (rhs, rhs_h) = self.with_depth_expr(op_sp, 21)?;
             end = rhs.span();
             if rhs_h > max_h {
                 max_h = rhs_h;
@@ -1639,7 +1680,7 @@ impl<'a> Parser<'a> {
         while self.peek_kw("or") {
             let op_sp = self.advance().span;
             self.debit_node(op_sp)?;
-            let (rhs, rhs_h) = self.parse_expr_box(11)?;
+            let (rhs, rhs_h) = self.with_depth_expr(op_sp, 11)?;
             end = rhs.span();
             if rhs_h > max_h {
                 max_h = rhs_h;
@@ -2049,57 +2090,12 @@ impl<'a> Parser<'a> {
 
         let over = if self.peek_kw("over") {
             let over_start = self.advance().span;
-            self.expect_lparen()?;
-            let mut partition_by = Vec::new();
-            let mut order_by = Vec::new();
-
-            if self.eat_kw("partition").is_some() {
-                self.expect_kw("by")?;
-                loop {
-                    let (pe, ph) = self.with_depth_expr(over_start, 0)?;
-                    if ph > max_h {
-                        max_h = ph;
-                    }
-                    partition_by.push(*pe);
-                    if matches!(self.peek().kind, TokenKind::Comma) {
-                        self.advance();
-                        continue;
-                    }
-                    break;
-                }
+            let (win_spec, win_h, over_end) = self.parse_window_spec(over_start)?;
+            if win_h > max_h {
+                max_h = win_h;
             }
-            if self.eat_kw("order").is_some() {
-                self.expect_kw("by")?;
-                loop {
-                    let (oi, oh) = self.with_depth(over_start, |p| p.parse_order_item())?;
-                    if oh > max_h {
-                        max_h = oh;
-                    }
-                    order_by.push(oi);
-                    if matches!(self.peek().kind, TokenKind::Comma) {
-                        self.advance();
-                        continue;
-                    }
-                    break;
-                }
-            }
-            if self.peek_kw("rows")
-                || self.peek_kw("range")
-                || self.peek_kw("groups")
-                || self.peek_kw("exclude")
-            {
-                return Err(Box::new(ParseError::unsupported_stmt(
-                    "explicit window frame clauses (ROWS/RANGE/GROUPS) are not supported",
-                    self.peek().span,
-                )));
-            }
-            let over_end = self.expect_rparen()?;
             end = over_end;
-            Some(Box::new(WindowSpec {
-                partition_by,
-                order_by,
-                span: over_start.join(over_end),
-            }))
+            Some(win_spec)
         } else {
             None
         };
@@ -2116,6 +2112,98 @@ impl<'a> Parser<'a> {
             }),
             h,
         ))
+    }
+
+    #[inline(never)]
+    fn parse_window_spec(
+        &mut self,
+        over_start: RawSpan,
+    ) -> Result<(Box<WindowSpec>, usize, RawSpan), Box<ParseError>> {
+        self.expect_lparen()?;
+        let mut partition_by = Vec::new();
+        let mut order_by = Vec::new();
+        let mut max_h = 0usize;
+
+        if self.eat_kw("partition").is_some() {
+            self.expect_kw("by")?;
+            loop {
+                let (pe, ph) = self.with_depth_expr(over_start, 0)?;
+                if ph > max_h {
+                    max_h = ph;
+                }
+                partition_by.push(*pe);
+                if matches!(self.peek().kind, TokenKind::Comma) {
+                    self.advance();
+                    continue;
+                }
+                break;
+            }
+        }
+        if self.eat_kw("order").is_some() {
+            self.expect_kw("by")?;
+            loop {
+                let (expr, oh) = self.with_depth_expr(over_start, 0)?;
+                if oh > max_h {
+                    max_h = oh;
+                }
+                let oi = self.parse_order_suffix(expr)?;
+                order_by.push(oi);
+                if matches!(self.peek().kind, TokenKind::Comma) {
+                    self.advance();
+                    continue;
+                }
+                break;
+            }
+        }
+        if self.peek_kw("rows")
+            || self.peek_kw("range")
+            || self.peek_kw("groups")
+            || self.peek_kw("exclude")
+        {
+            return Err(Box::new(ParseError::unsupported_stmt(
+                "explicit window frame clauses (ROWS/RANGE/GROUPS) are not supported",
+                self.peek().span,
+            )));
+        }
+        let over_end = self.expect_rparen()?;
+        Ok((
+            Box::new(WindowSpec {
+                partition_by,
+                order_by,
+                span: over_start.join(over_end),
+            }),
+            max_h,
+            over_end,
+        ))
+    }
+
+    #[inline(never)]
+    #[allow(clippy::boxed_local)]
+    fn parse_order_suffix(&mut self, expr: Box<Expr>) -> Result<OrderItem, Box<ParseError>> {
+        let start = expr.span();
+        let mut end = start;
+        let mut desc = false;
+        if let Some(sp) = self.eat_kw("asc") {
+            end = sp;
+        } else if let Some(sp) = self.eat_kw("desc") {
+            desc = true;
+            end = sp;
+        }
+        if self.eat_kw("nulls").is_some() {
+            if let Some(sp) = self.eat_kw("first").or_else(|| self.eat_kw("last")) {
+                end = sp;
+            } else {
+                return Err(Box::new(ParseError::syntax(
+                    "expected FIRST or LAST after NULLS",
+                    self.peek().span,
+                )));
+            }
+        }
+        Ok(OrderItem {
+            expr: *expr,
+            desc,
+            span: start.join(end),
+        })
     }
 }
 

@@ -17,6 +17,7 @@ except ImportError:  # pragma: no cover
 MAX_AST_NODES_CHECK = 16384
 MAX_MIGRATIONS = 256
 MAX_QUERIES = 256
+MAX_MIGRATE_WORK_UNITS = 4194304
 MAX_DIAGNOSTICS = 1024
 
 
@@ -174,6 +175,8 @@ def main(argv):
         cases += 1
 
         # 5. --file /dev/zero -> immediate DQT001
+        if sys.platform.startswith("linux") and not Path("/dev/zero").exists():
+            raise FuzzError("/dev/zero missing on Linux host")
         if Path("/dev/zero").exists():
             rc_z, p_z = run_case(
                 "file-dev-zero",
@@ -186,33 +189,151 @@ def main(argv):
                 raise FuzzError(f"file-dev-zero: expected DQT001, got rc={rc_z} {p_z!r}")
             cases += 1
 
-        # 6. Maximum legal migrate product: 256 steps x 256 queries -> exit 0 within 5.0s!
+        # 5b. 127-level legal nested CTE and 128-level mixed-precedence under 1 MiB RLIMIT_STACK
+        cte_127_check = (
+            "CREATE TABLE t (a INT NOT NULL); "
+            + "WITH c AS (" * 127
+            + "SELECT a FROM t"
+            + ") SELECT a FROM c" * 127
+            + ";"
+        ).encode("ascii")
+        rc_c127, p_c127 = run_case(
+            "nested-cte-127-check-1mib",
+            bin_path,
+            ["check", "--max-depth", "128"],
+            cte_127_check,
+            timeout_s=2.0,
+            limit_stack=True,
+        )
+        if rc_c127 != 0 or p_c127.get("ok") is not True:
+            raise FuzzError(f"nested-cte-127-check: expected rc=0, got rc={rc_c127} {p_c127!r}")
+        cases += 1
+
+        cte_128_check = (
+            "CREATE TABLE t (a INT NOT NULL); "
+            + "WITH c AS (" * 128
+            + "SELECT a FROM t"
+            + ") SELECT a FROM c" * 128
+            + ";"
+        ).encode("ascii")
+        rc_c128, p_c128 = run_case(
+            "nested-cte-128-check-1mib",
+            bin_path,
+            ["check", "--max-depth", "128"],
+            cte_128_check,
+            timeout_s=2.0,
+            limit_stack=True,
+        )
+        if rc_c128 != 1 or p_c128["diagnostics"][0]["rule_id"] != "DQT004":
+            raise FuzzError(f"nested-cte-128-check: expected DQT004, got rc={rc_c128} {p_c128!r}")
+        cases += 1
+
+        mixed_128_check = (
+            "CREATE TABLE t (a INT NOT NULL, b BOOL NOT NULL, s TEXT NOT NULL); SELECT "
+            + "b OR b AND a = a || s + a * (" * 128
+            + "a"
+            + ")" * 128
+            + " AS x FROM t;"
+        ).encode("ascii")
+        rc_mx, p_mx = run_case(
+            "mixed-precedence-128-1mib",
+            bin_path,
+            ["check", "--max-depth", "128"],
+            mixed_128_check,
+            timeout_s=2.0,
+            limit_stack=True,
+        )
+        if rc_mx != 1 or p_mx["diagnostics"][0]["rule_id"] != "DQT004":
+            raise FuzzError(f"mixed-precedence-128: expected DQT004, got rc={rc_mx} {p_mx!r}")
+        cases += 1
+
+        # 6. Maximum legal migrate product: 256 steps x 256 4-predicate WHERE queries (1,245,184 units) -> exit 0!
         mig_lines = [
             "-- @schema big",
-            "CREATE TABLE t0 (id INT NOT NULL);",
+            "CREATE TABLE t0 (id INT NOT NULL, c1 INT NOT NULL, c2 INT NOT NULL, c3 INT NOT NULL, c4 INT NOT NULL);",
             "CREATE TABLE t1 (id INT NOT NULL);",
             "CREATE TABLE t2 (id INT NOT NULL);",
             "CREATE TABLE t3 (id INT NOT NULL);",
         ]
         for s in range(MAX_MIGRATIONS):
             mig_lines.append(f"-- @migration s{s:03d}")
-            mig_lines.append(f"ALTER TABLE t{s % 4} ADD COLUMN c{s:03d} INT;")
+            mig_lines.append(f"ALTER TABLE t{s % 4} ADD COLUMN col_{s:03d} INT;")
         for q in range(MAX_QUERIES):
             mig_lines.append(f"-- @query q{q:03d}")
-            mig_lines.append("SELECT id FROM t0;")
+            mig_lines.append("SELECT id FROM t0 WHERE c1 = 1 AND c2 = 2 AND c3 = 3 AND c4 = 4;")
         big_bundle = ("\n".join(mig_lines) + "\n").encode("ascii")
         rc_big, p_big = run_case(
-            "migrate-256x256-max-legal",
+            "migrate-256x256-where4-max-legal",
             bin_path,
             ["migrate"],
             big_bundle,
             timeout_s=5.0,
         )
         if rc_big != 0 or p_big.get("ok") is not True:
-            raise FuzzError(f"migrate-256x256: expected rc=0, got rc={rc_big} {p_big!r}")
+            raise FuzzError(f"migrate-256x256-where4: expected rc=0, got rc={rc_big} {p_big!r}")
         if len(p_big["steps"]) != MAX_MIGRATIONS or len(p_big["queries"]) != MAX_QUERIES:
             raise FuzzError(
-                f"migrate-256x256: expected 256x256, got {len(p_big['steps'])}x{len(p_big['queries'])}"
+                f"migrate-256x256-where4: expected 256x256, got {len(p_big['steps'])}x{len(p_big['queries'])}"
+            )
+        cases += 1
+
+        # 6b. Exact black-box boundary at real MAX_MIGRATE_WORK_UNITS (4,194,304 passes; 4,194,305 -> DQT005)
+        def make_chain_q(target_nodes):
+            if target_nodes % 2 == 0:
+                terms = (target_nodes - 2) // 2
+                return "SELECT " + "+".join(["1"] * terms) + " AS x FROM t0;"
+            terms = (target_nodes - 3) // 2
+            return "SELECT (1)+" + "+".join(["1"] * (terms - 1)) + " AS x FROM t0;"
+
+        base_steps = [
+            "-- @schema wb",
+            "CREATE TABLE t0 (id INT NOT NULL);",
+            "CREATE TABLE t1 (id INT NOT NULL);",
+            "CREATE TABLE t2 (id INT NOT NULL);",
+            "CREATE TABLE t3 (id INT NOT NULL);",
+        ]
+        for s in range(MAX_MIGRATIONS):
+            base_steps.append(f"-- @migration s{s:03d}")
+            base_steps.append(f"ALTER TABLE t{s % 4} ADD COLUMN e{s:03d} INT;")
+
+        q_4096 = make_chain_q(4096)
+        exact_wb_lines = list(base_steps)
+        for q in range(4):
+            exact_wb_lines.append(f"-- @query q{q}")
+            exact_wb_lines.append(q_4096)
+        rc_ex, p_ex = run_case(
+            "migrate-work-budget-exact",
+            bin_path,
+            ["migrate"],
+            ("\n".join(exact_wb_lines) + "\n").encode("ascii"),
+            timeout_s=5.0,
+        )
+        if rc_ex != 0 or p_ex.get("ok") is not True:
+            raise FuzzError(f"migrate-work-budget-exact: expected rc=0, got rc={rc_ex} {p_ex!r}")
+        cases += 1
+
+        over_wb_lines = list(base_steps)
+        over_wb_lines.extend(["-- @query q0", make_chain_q(65)])
+        over_wb_lines.extend(["-- @query q1", q_4096])
+        over_wb_lines.extend(["-- @query q2", q_4096])
+        over_wb_lines.extend(["-- @query q3", q_4096])
+        over_wb_lines.extend(["-- @query q4", make_chain_q(4095)])
+        rc_ov, p_ov = run_case(
+            "migrate-work-budget-plus-one",
+            bin_path,
+            ["migrate"],
+            ("\n".join(over_wb_lines) + "\n").encode("ascii"),
+            timeout_s=5.0,
+        )
+        expected_msg = f"{MAX_MIGRATE_WORK_UNITS + 1} > {MAX_MIGRATE_WORK_UNITS}"
+        if (
+            rc_ov != 1
+            or p_ov.get("analysis_complete") is not False
+            or p_ov["diagnostics"][0]["rule_id"] != "DQT005"
+            or expected_msg not in p_ov["diagnostics"][0]["message"]
+        ):
+            raise FuzzError(
+                f"migrate-work-budget-plus-one: expected DQT005 ({expected_msg}), got rc={rc_ov} {p_ov!r}"
             )
         cases += 1
 
@@ -264,6 +385,10 @@ def main(argv):
             if rc_ag != 1 or p_ag["diagnostics"][0]["rule_id"] != "DQT001":
                 raise FuzzError(f"migrate-multifile-agg-bytes: expected DQT001, got {p_ag!r}")
             cases += 1
+
+        expected_cases = 26 if Path("/dev/zero").exists() else 25
+        if cases != expected_cases:
+            raise FuzzError(f"unexpected torture case count: ran {cases}, expected {expected_cases}")
 
     except FuzzError as exc:
         print(f"FAIL {exc}", file=sys.stderr)

@@ -544,7 +544,7 @@ pub enum SelectItem {
 pub struct CteDef {
     pub name: Ident,
     pub col_aliases: Vec<Ident>,
-    pub query: SelectQuery,
+    pub query: Box<SelectQuery>,
     pub span: RawSpan,
 }
 
@@ -555,12 +555,26 @@ pub struct SelectQuery {
     pub items: Vec<SelectItem>,
     pub from: Option<TableRef>,
     pub joins: Vec<JoinClause>,
-    pub where_clause: Option<Expr>,
+    pub where_clause: Option<Box<Expr>>,
     pub group_by: Vec<Expr>,
-    pub having: Option<Expr>,
+    pub having: Option<Box<Expr>>,
     pub order_by: Vec<OrderItem>,
     pub limit: Option<u64>,
     pub span: RawSpan,
+}
+
+/// Iterative explicit-stack Drop so deeply nested WITH CTE chains never overflow the call stack.
+impl Drop for SelectQuery {
+    fn drop(&mut self) {
+        if self.ctes.is_empty() {
+            return;
+        }
+        let mut stack: Vec<CteDef> = Vec::new();
+        stack.append(&mut self.ctes);
+        while let Some(mut cte) = stack.pop() {
+            stack.append(&mut cte.query.ctes);
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

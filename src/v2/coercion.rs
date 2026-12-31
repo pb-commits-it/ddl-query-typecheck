@@ -480,7 +480,14 @@ impl<'a> CoercionSink<'a> {
         match classify_pair_promotion(a, b) {
             PairPromotion::Clean => {}
             PairPromotion::LosslessWidening { column_promoted } => {
-                let msg = if in_predicate && column_promoted {
+                // PostgreSQL provides index-safe cross-type btree operators for int4/int8;
+                // promoting an integer column to numeric/double (e.g. int_col = 1.5 or int_col = numeric_col)
+                // defeats btree index scans on the integer column.
+                let is_int4_int8_pair = matches!(
+                    (a.ty, b.ty),
+                    (ScalarType::Int, ScalarType::BigInt) | (ScalarType::BigInt, ScalarType::Int)
+                );
+                let msg = if in_predicate && column_promoted && !is_int4_int8_pair {
                     format!(
                         "implicit widening between '{}' and '{}' promotes column operand and may defeat index usage",
                         a.ty.display_name(),

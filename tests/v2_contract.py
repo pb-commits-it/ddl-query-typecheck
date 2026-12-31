@@ -134,17 +134,14 @@ def run_pg14_witness_oracle(bin_path):
         {"id": 3, "dept": "b", "off": 2, "v": 30, "pid": None},
     ]
 
-    # 1. LAG witness cases: exact non-null, nullable-column offset, NULL-literal offset
+    # 1. LAG witness cases: derive expected nullability directly from executed rows
     lag_exact = oracle_lag(rows, "v", 1, 0, True)
     lag_nullable_off = oracle_lag(rows, "v", lambda row: row["off"], 0, True)
     lag_null_lit = oracle_lag(rows, "v", None, 0, True)
+    lag_promoted = oracle_lag(rows, "v", 1, 0.5, True)
 
-    if any(x is None for x in lag_exact):
-        raise V2ContractError(f"oracle internal error: lag_exact had None: {lag_exact!r}")
-    if not any(x is None for x in lag_nullable_off):
-        raise V2ContractError(f"oracle internal error: lag_nullable_off expected None")
-    if not any(x is None for x in lag_null_lit):
-        raise V2ContractError(f"oracle internal error: lag_null_lit expected None")
+    def nullability_of(vals):
+        return "never" if all(x is not None for x in vals) else "maybe"
 
     sql_lag = (
         "CREATE TABLE t (id INT NOT NULL, off INT, v INT NOT NULL, ts TIMESTAMPTZ NOT NULL);"
@@ -161,11 +158,11 @@ def run_pg14_witness_oracle(bin_path):
         bin_path,
         sql_lag,
         [
-            ("id", "int", "never"),
-            ("exact_prev", "int", "never"),
-            ("nullable_off_prev", "int", "maybe"),
-            ("null_lit_prev", "int", "maybe"),
-            ("promoted_prev", "numeric", "never"),
+            ("id", "int", nullability_of([row["id"] for row in rows])),
+            ("exact_prev", "int", nullability_of(lag_exact)),
+            ("nullable_off_prev", "int", nullability_of(lag_nullable_off)),
+            ("null_lit_prev", "int", nullability_of(lag_null_lit)),
+            ("promoted_prev", "numeric", nullability_of(lag_promoted)),
         ],
     )
 
@@ -186,15 +183,6 @@ def run_pg14_witness_oracle(bin_path):
     )
 
     # 3. Self-join + WHERE narrowing witness (only a.pid narrowed, not b.pid)
-    left_rows = rows
-    right_rows = rows
-    joined = [
-        (a, b)
-        for a in left_rows
-        for b in right_rows
-        if a["id"] == b["id"] and a["pid"] is not None
-    ]
-    # Also test a world where b.pid IS NULL while a.pid IS NOT NULL
     world2 = [
         {"id": 1, "grp": 1, "pid": 10},
         {"id": 2, "grp": 1, "pid": None},
@@ -205,11 +193,8 @@ def run_pg14_witness_oracle(bin_path):
         for b in world2
         if a["grp"] == b["grp"] and a["pid"] is not None
     ]
-    if any(a["pid"] is None for a, _ in sj_world2):
-        raise V2ContractError("oracle internal error: a.pid was None after filter")
-    if not any(b["pid"] is None for _, b in sj_world2):
-        raise V2ContractError("oracle internal error: b.pid expected None in witness")
-    _ = joined
+    ap_null = nullability_of([a["pid"] for a, _ in sj_world2])
+    bp_null = nullability_of([b["pid"] for _, b in sj_world2])
 
     sql_sj = (
         "CREATE TABLE t (id INT NOT NULL, grp INT NOT NULL, pid INT);"
@@ -221,7 +206,7 @@ def run_pg14_witness_oracle(bin_path):
         "oracle-self-join-where",
         bin_path,
         sql_sj,
-        [("ap", "int", "never"), ("bp", "int", "maybe")],
+        [("ap", "int", ap_null), ("bp", "int", bp_null)],
     )
 
     # 4. CTE shadowing & non-recursive self-reference
@@ -400,6 +385,8 @@ def run_check_contract(bin_path):
 
     # /dev/full stdout write failure in v2 check mode -> exit 2, empty stderr
     dev_full = Path("/dev/full")
+    if sys.platform.startswith("linux") and not dev_full.exists():
+        raise V2ContractError("/dev/full missing on Linux host")
     if dev_full.exists():
         with dev_full.open("wb") as sink:
             rc, _, err = run_bin(
@@ -569,13 +556,47 @@ def run_migrate_contract(bin_path):
         raise V2ContractError(f"migrate-malformed-dqt009: rc={rc_m} payload={p_m!r}")
     cases += 1
 
-    # 5. --strict-coercion + --fail-on none -> exit 2
-    rc_bad, out_bad, err_bad = run_bin(
-        bin_path, ["migrate", "--strict-coercion", "--fail-on", "none"], expand_bundle
-    )
-    if rc_bad != 2 or out_bad != b"" or err_bad != b"":
-        raise V2ContractError(f"migrate-strict-none: expected rc=2, got {rc_bad}")
-    cases += 1
+    # 5. --strict-coercion + --fail-on none AND --dual-read + --fail-on none -> exit 2
+    for lbl, bad_flags in (
+        ("migrate-strict-none", ["migrate", "--strict-coercion", "--fail-on", "none"]),
+        ("migrate-dual-read-none", ["migrate", "--dual-read", "--fail-on", "none"]),
+    ):
+        rc_bad, out_bad, err_bad = run_bin(bin_path, bad_flags, expand_bundle)
+        if rc_bad != 2 or out_bad != b"" or err_bad != b"":
+            raise V2ContractError(f"{lbl}: expected rc=2, got {rc_bad}")
+        cases += 1
+
+    # 5b. Parse-failing queries (WITH RECURSIVE, 3-arg NULLIF, COALESCE OVER) MUST emit incomplete DQT200
+    # AND still report DDL hazards (DQT202, DQT205) even under --fail-on none!
+    for lbl, bad_q in (
+        ("migrate-parse-err-recursive", "WITH RECURSIVE r AS (SELECT id FROM t) SELECT id FROM r;"),
+        ("migrate-parse-err-nullif", "SELECT NULLIF(id, 1, 2) AS x FROM t;"),
+        ("migrate-parse-err-coalesce-over", "SELECT COALESCE(id) OVER () AS x FROM t;"),
+    ):
+        b_parse = (
+            "-- @schema app\n"
+            "CREATE TABLE t (id INT NOT NULL, v INT NOT NULL);\n"
+            "CREATE TABLE u (id INT NOT NULL);\n"
+            "-- @migration m_hazards\n"
+            "DROP TABLE u;\n"
+            "ALTER TABLE t ALTER COLUMN v TYPE REAL;\n"
+            "-- @query q_ok\n"
+            "SELECT id FROM t;\n"
+            "-- @query q_bad\n"
+            f"{bad_q}\n"
+        ).encode("ascii")
+        rc_p, out_p, err_p = run_bin(bin_path, ["migrate", "--fail-on", "none"], b_parse)
+        p_p = ensure_ascii_json(lbl, out_p, err_p)
+        rules_p = {d["rule_id"] for d in p_p["diagnostics"]}
+        if (
+            rc_p != 1
+            or p_p["analysis_complete"] is not False
+            or not {"DQT200", "DQT202", "DQT205"}.issubset(rules_p)
+        ):
+            raise V2ContractError(
+                f"{lbl}: expected rc=1 incomplete + DQT200/DQT202/DQT205, got rc={rc_p} rules={rules_p!r}"
+            )
+        cases += 1
 
     # 6. Multi-file directory natural sorting + symlink rejection + --artifact conflict
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -598,6 +619,37 @@ def run_migrate_contract(bin_path):
         steps = [s["step_id"] for s in p_mf["steps"]]
         if rc_mf != 0 or steps != ["2_first", "10_second"]:
             raise V2ContractError(f"migrate-multifile: rc={rc_mf} steps={steps!r} payload={p_mf!r}")
+        cases += 1
+
+        # Single-file --migrations with -- @migration directives & --queries semicolon q001/q002 IDs
+        mig_single = root / "steps_bundle.sql"
+        mig_single.write_text(
+            "-- @migration first_step\nALTER TABLE t ADD COLUMN c_a INT;\n"
+            "-- @migration second_step\nALTER TABLE t ADD COLUMN c_b TEXT;\n",
+            encoding="ascii",
+        )
+        q_multi = root / "semi_queries.sql"
+        q_multi.write_text("SELECT id FROM t;\nSELECT id AS k FROM t;\n", encoding="ascii")
+        rc_sf, out_sf, err_sf = run_bin(
+            bin_path,
+            [
+                "migrate",
+                "--schema",
+                str(sp),
+                "--migrations",
+                str(mig_single),
+                "--queries",
+                str(q_multi),
+            ],
+            b"",
+        )
+        p_sf = ensure_ascii_json("migrate-single-file-delims", out_sf, err_sf)
+        sf_steps = [s["step_id"] for s in p_sf["steps"]]
+        sf_queries = [q["query_id"] for q in p_sf["queries"]]
+        if rc_sf != 0 or sf_steps != ["first_step", "second_step"] or sf_queries != ["q001", "q002"]:
+            raise V2ContractError(
+                f"migrate-single-file-delims: rc={rc_sf} steps={sf_steps!r} queries={sf_queries!r}"
+            )
         cases += 1
 
         # --artifact conflict with multi-file -> exit 2
@@ -752,6 +804,8 @@ def run_sarif_contract(bin_path):
             bin_path, ["check", "--format", "sarif", "--strict-coercion", "--file", str(weird)], b""
         )
         s_u = ensure_ascii_json("sarif-uri-encode", out_u, err_u)
+        if rc_u != 1:
+            raise V2ContractError(f"sarif-uri-encode: expected rc=1 under strict-coercion, got {rc_u}")
         run_u = validate_sarif_structure("sarif-uri-encode", s_u)
         uri = run_u["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
         if not uri.endswith("/my%20file%231%3Fa%3D100%25.sql"):
@@ -778,8 +832,37 @@ def run_sarif_contract(bin_path):
     validate_sarif_structure("sarif-migrate", s_ms, mig_bundle)
     cases += 1
 
+    # 6b. Migrate SARIF --fail-on none with WITH RECURSIVE query -> executionSuccessful=false + DQT200/202/205
+    rec_bundle = (
+        "-- @schema app\n"
+        "CREATE TABLE t (id INT NOT NULL, v INT NOT NULL);\n"
+        "CREATE TABLE u (id INT NOT NULL);\n"
+        "-- @migration m_haz\n"
+        "DROP TABLE u;\n"
+        "ALTER TABLE t ALTER COLUMN v TYPE REAL;\n"
+        "-- @query q_rec\n"
+        "WITH RECURSIVE r AS (SELECT id FROM t) SELECT id FROM r;\n"
+    ).encode("ascii")
+    rc_rm, out_rm, err_rm = run_bin(
+        bin_path, ["migrate", "--format", "sarif", "--fail-on", "none"], rec_bundle
+    )
+    s_rm = ensure_ascii_json("sarif-migrate-parse-err-none", out_rm, err_rm)
+    run_rm = validate_sarif_structure("sarif-migrate-parse-err-none", s_rm, rec_bundle)
+    rm_rules = {r["ruleId"] for r in run_rm["results"]}
+    if (
+        rc_rm != 1
+        or run_rm["invocations"][0]["executionSuccessful"] is not False
+        or not {"DQT200", "DQT202", "DQT205"}.issubset(rm_rules)
+    ):
+        raise V2ContractError(
+            f"sarif-migrate-parse-err-none: rc={rc_rm} inv={run_rm['invocations'][0]!r} rules={rm_rules!r}"
+        )
+    cases += 1
+
     # 7. /dev/full exit 2 in SARIF mode
     dev_full = Path("/dev/full")
+    if sys.platform.startswith("linux") and not dev_full.exists():
+        raise V2ContractError("/dev/full missing on Linux host")
     if dev_full.exists():
         with dev_full.open("wb") as sink:
             rc_df, _, err_df = run_bin(

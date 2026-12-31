@@ -1159,7 +1159,7 @@ fn split_semicolon_queries(
 struct ParsedQuery {
     id: String,
     source_idx: usize,
-    query: SelectQuery,
+    query: Option<SelectQuery>,
     ast_nodes: usize,
 }
 
@@ -1341,36 +1341,68 @@ fn replay_bundle(bundle: ParsedBundle, cfg: &MigrateConfig, max_depth: usize) ->
                 parsed_queries.push(ParsedQuery {
                     id: q_sec.id.clone(),
                     source_idx: q_sec.source_idx,
-                    query: q,
+                    query: Some(q),
                     ast_nodes: used.max(1),
                 });
             }
             Err(err) => {
                 // Also support parse_query_list unused-check by keeping parser helper clean
                 let _ = parse_query_list;
-                let tier = if matches!(err.rule_id, "DQT115" | "DQT117" | "DQT111") {
-                    RuleTier::Finding
+                // Anti-DoS depth/budget errors abort immediately as incomplete-tier diagnostics.
+                if matches!(err.rule_id, "DQT004" | "DQT005") {
+                    let mut d = Diagnostic::new(
+                        err.rule_id,
+                        err.code,
+                        Severity::Error,
+                        RuleTier::Incomplete,
+                        err.message,
+                        &src.artifact,
+                        src.resolve(err.span),
+                    );
+                    d.query_id = Some(q_sec.id.clone());
+                    diags.push(d);
+                    return finish_migrate_result(
+                        cfg,
+                        bundle.schema_name,
+                        Vec::new(),
+                        Vec::new(),
+                        diags,
+                    );
+                }
+                // Query parse errors (including DQT111/DQT115/DQT117) mark the baseline query
+                // invalid with an incomplete-tier diagnostic and continue replaying DDL steps
+                // so DDL hazards and remaining queries are still reported.
+                let (rule_id, code, msg) = if matches!(err.rule_id, "DQT111" | "DQT115" | "DQT117")
+                {
+                    (
+                        "DQT200",
+                        "baseline_invalid",
+                        format!(
+                            "query '{}' failed baseline validation ({}): {}",
+                            q_sec.id, err.code, err.message
+                        ),
+                    )
                 } else {
-                    RuleTier::Incomplete
+                    (err.rule_id, err.code, err.message)
                 };
                 let mut d = Diagnostic::new(
-                    err.rule_id,
-                    err.code,
+                    rule_id,
+                    code,
                     Severity::Error,
-                    tier,
-                    err.message,
+                    RuleTier::Incomplete,
+                    msg,
                     &src.artifact,
                     src.resolve(err.span),
                 );
                 d.query_id = Some(q_sec.id.clone());
+                d.origin = Some("baseline".to_string());
                 diags.push(d);
-                return finish_migrate_result(
-                    cfg,
-                    bundle.schema_name,
-                    Vec::new(),
-                    Vec::new(),
-                    diags,
-                );
+                parsed_queries.push(ParsedQuery {
+                    id: q_sec.id.clone(),
+                    source_idx: q_sec.source_idx,
+                    query: None,
+                    ast_nodes: 0,
+                });
             }
         }
     }
@@ -1378,13 +1410,19 @@ fn replay_bundle(bundle: ParsedBundle, cfg: &MigrateConfig, max_depth: usize) ->
     // 4. Evaluate baseline contracts Contract(Q_j, S0)
     let mut query_states: Vec<QueryTrackState> = Vec::with_capacity(parsed_queries.len());
     let mut query_ever_failed: Vec<bool> = vec![false; parsed_queries.len()];
-    let mut baseline_invalid = false;
+    let mut baseline_broken: Vec<bool> = vec![false; parsed_queries.len()];
 
-    for pq in &parsed_queries {
+    for (q_idx, pq) in parsed_queries.iter().enumerate() {
+        let Some(ref q) = pq.query else {
+            baseline_broken[q_idx] = true;
+            query_ever_failed[q_idx] = true;
+            query_states.push(QueryTrackState::Broken);
+            continue;
+        };
         let src = &bundle.sources[pq.source_idx];
         match check_query_against_catalog(
             &catalog,
-            &pq.query,
+            q,
             &src.line_index,
             &src.bytes,
             &src.artifact,
@@ -1404,7 +1442,8 @@ fn replay_bundle(bundle: ParsedBundle, cfg: &MigrateConfig, max_depth: usize) ->
                 });
             }
             Err(err) => {
-                baseline_invalid = true;
+                baseline_broken[q_idx] = true;
+                query_ever_failed[q_idx] = true;
                 let mut d = Diagnostic::new(
                     "DQT200",
                     "baseline_invalid",
@@ -1425,17 +1464,14 @@ fn replay_bundle(bundle: ParsedBundle, cfg: &MigrateConfig, max_depth: usize) ->
         }
     }
 
-    if baseline_invalid {
-        return finish_migrate_result(cfg, bundle.schema_name, Vec::new(), Vec::new(), diags);
-    }
-
-    // 5. Replay ordered steps M_1 .. M_k
+    // 5. Replay ordered steps M_1 .. M_k (still analyzes DDL hazards & valid queries even when
+    // one or more baseline queries failed validation with incomplete-tier DQT200).
     let mut step_reports: Vec<StepReport> = Vec::with_capacity(parsed_steps.len());
     let mut work_budget = MigrateWorkBudget::new(cfg.max_work_units);
 
     for (step_id, step_src_idx, ddls) in &parsed_steps {
         let step_src = &bundle.sources[*step_src_idx];
-        let pre_step_tables: BTreeSet<String> = catalog.tables.keys().cloned().collect();
+        let mut pre_step_tables: BTreeSet<String> = catalog.tables.keys().cloned().collect();
         let diag_start_idx = diags.len();
 
         // Classify and apply each DDL in M_i
@@ -1468,11 +1504,23 @@ fn replay_bundle(bundle: ParsedBundle, cfg: &MigrateConfig, max_depth: usize) ->
             ) {
                 err.step_id = Some(step_id.clone());
                 diags.push(*err);
+            } else if let DdlStmt::AlterRenameTable { table, to, .. } = ddl {
+                // Keep tracking pre-existing tables under their new name within the same step
+                // so a subsequent ADD COLUMN ... NOT NULL without DEFAULT still triggers DQT201.
+                if pre_step_tables.remove(&table.name) {
+                    pre_step_tables.insert(to.name.clone());
+                }
             }
         }
 
-        // Re-check every query Q_j against S_i and diff S_{i-1} -> S_i
+        // Re-check every baseline-valid query Q_j against S_i and diff S_{i-1} -> S_i
         for (q_idx, pq) in parsed_queries.iter().enumerate() {
+            if baseline_broken[q_idx] {
+                continue;
+            }
+            let Some(ref q) = pq.query else {
+                continue;
+            };
             if !work_budget.debit(pq.ast_nodes) {
                 let q_src = &bundle.sources[pq.source_idx];
                 let mut d = Diagnostic::new(
@@ -1503,7 +1551,7 @@ fn replay_bundle(bundle: ParsedBundle, cfg: &MigrateConfig, max_depth: usize) ->
             let q_src = &bundle.sources[pq.source_idx];
             match check_query_against_catalog(
                 &catalog,
-                &pq.query,
+                q,
                 &q_src.line_index,
                 &q_src.bytes,
                 &q_src.artifact,
@@ -1523,13 +1571,7 @@ fn replay_bundle(bundle: ParsedBundle, cfg: &MigrateConfig, max_depth: usize) ->
                     } = &query_states[q_idx]
                     {
                         let had_contract_issue = diff_query_contracts(
-                            old_cols,
-                            &new_cols,
-                            &pq.id,
-                            step_id,
-                            q_src,
-                            pq.query.span,
-                            &mut diags,
+                            old_cols, &new_cols, &pq.id, step_id, q_src, q.span, &mut diags,
                         );
                         if had_contract_issue {
                             query_ever_failed[q_idx] = true;

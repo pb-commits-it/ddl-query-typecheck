@@ -42,7 +42,7 @@
   <rect x="742" y="96" width="182" height="122" fill="#fef2f2" stroke="#dc2626" stroke-width="1.8" rx="8"/>
   <text x="833" y="118" text-anchor="middle" font-family="ui-monospace, monospace" font-size="13" font-weight="700" fill="#991b1b">S3: 003_contract</text>
   <text x="833" y="138" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#1e293b">DROP COLUMN note</text>
-  <text x="833" y="153" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#1e293b">TYPE NUMERIC -&gt; DOUBLE</text>
+  <text x="833" y="153" text-anchor="middle" font-family="ui-monospace, monospace" font-size="10" fill="#1e293b">TYPE BIGINT -&gt; DOUBLE</text>
   <rect x="756" y="166" width="154" height="40" fill="#ffffff" stroke="#ef4444" stroke-width="1.2" rx="5"/>
   <text x="833" y="183" text-anchor="middle" font-family="ui-sans-serif, sans-serif" font-size="10" font-weight="700" fill="#b91c1c">BLOCKING (Exit 1)</text>
   <text x="833" y="198" text-anchor="middle" font-family="ui-monospace, monospace" font-size="9.5" fill="#b91c1c">DQT203/205 + DQT211</text>

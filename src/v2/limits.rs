@@ -17,7 +17,11 @@ pub const MAX_JOINS: usize = 16;
 pub const MAX_SELECT_ITEMS: usize = 256;
 pub const MAX_MIGRATIONS: usize = 256;
 pub const MAX_QUERIES: usize = 256;
-pub const MAX_MIGRATE_WORK_UNITS: usize = 1_048_576;
+/// Calibrated empirically against a 256-step x 256-query 4-predicate WHERE bundle
+/// (1,245,184 units, ~75 ms on release CPU) and sized to 256 x 256 x 64 = 4,194,304
+/// so realistic maximum-legal-product workloads stay well under budget while still
+/// enforcing a hard anti-DoS cap reachable at the exact constant boundary.
+pub const MAX_MIGRATE_WORK_UNITS: usize = 4_194_304;
 pub const MAX_DIAGNOSTICS: usize = 1_024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
